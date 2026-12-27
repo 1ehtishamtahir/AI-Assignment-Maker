@@ -118,7 +118,7 @@ def _sync_create_and_analyze(
     if filename and file_bytes:
         kind = extract.validate_upload(filename, file_bytes)
         ext = Path(filename).suffix.lower()
-        fpath = db.UPLOADS_DIR / f"{pid}_{uuid.uuid4().hex}{ext}"
+        fpath = db.active_uploads_dir() / f"{pid}_{uuid.uuid4().hex}{ext}"
         fpath.write_bytes(file_bytes)
         db.run(
             "INSERT INTO uploaded_files(project_id, original_filename, file_type, file_size, storage_path, created_at) "
@@ -361,10 +361,12 @@ class EditDetailsModal(discord.ui.Modal, title="Verify / Edit Assignment Details
 
 
 class AddProfileModal(discord.ui.Modal, title="Create Student Profile"):
-    def __init__(self, refresh_callback=None):
+    def __init__(self, refresh_callback=None, guild_id: int | None = None):
         super().__init__()
         self.refresh_callback = refresh_callback
-        defaults = (db.get_public_settings().get("default_student_details") or {})
+        self.guild_id = guild_id
+        with db.guild_context(guild_id):
+            defaults = (db.get_public_settings().get("default_student_details") or {})
         self.p_name = discord.ui.TextInput(
             label="Submitted By (Student Full Name)",
             placeholder="e.g. Muhammad Ehtisham Tahir",
@@ -406,20 +408,22 @@ class AddProfileModal(discord.ui.Modal, title="Create Student Profile"):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        sec_raw = self.p_section.value.strip()
-        section, semester = (sec_raw.split("|", 1) + [""])[:2] if "|" in sec_raw else (sec_raw, "")
-        label = f"{self.p_name.value.strip()} ({self.p_roll.value.strip()})"
-        default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
-        prof = db.create_profile(
-            label=label,
-            student_name=self.p_name.value.strip(),
-            student_id=self.p_roll.value.strip(),
-            section=section.strip(),
-            semester=semester.strip(),
-            institution=self.p_uni.value.strip(),
-            department=self.p_dept.value.strip(),
-            logo_filename=default_logo,
-        )
+        gid = interaction.guild_id or self.guild_id
+        with db.guild_context(gid):
+            sec_raw = self.p_section.value.strip()
+            section, semester = (sec_raw.split("|", 1) + [""])[:2] if "|" in sec_raw else (sec_raw, "")
+            label = f"{self.p_name.value.strip()} ({self.p_roll.value.strip()})"
+            default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
+            prof = db.create_profile(
+                label=label,
+                student_name=self.p_name.value.strip(),
+                student_id=self.p_roll.value.strip(),
+                section=section.strip(),
+                semester=semester.strip(),
+                institution=self.p_uni.value.strip(),
+                department=self.p_dept.value.strip(),
+                logo_filename=default_logo,
+            )
         if self.refresh_callback:
             await self.refresh_callback(interaction, prof["id"])
         else:
@@ -430,10 +434,11 @@ class AddProfileModal(discord.ui.Modal, title="Create Student Profile"):
 
 
 class EditProfileModal(discord.ui.Modal, title="Edit Student Profile"):
-    def __init__(self, prof: dict[str, Any], refresh_callback=None):
+    def __init__(self, prof: dict[str, Any], refresh_callback=None, guild_id: int | None = None):
         super().__init__()
         self.prof_id = int(prof["id"])
         self.refresh_callback = refresh_callback
+        self.guild_id = guild_id
         sec_sem = f"{prof.get('section', '')} | {prof.get('semester', '')}".strip(" |")
         self.p_name = discord.ui.TextInput(
             label="Submitted By (Student Full Name)",
@@ -469,21 +474,23 @@ class EditProfileModal(discord.ui.Modal, title="Edit Student Profile"):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        sec_raw = self.p_section.value.strip()
-        section, semester = (sec_raw.split("|", 1) + [""])[:2] if "|" in sec_raw else (sec_raw, "")
-        label = f"{self.p_name.value.strip()} ({self.p_roll.value.strip()})"
-        prof = db.update_profile(
-            self.prof_id,
-            {
-                "label": label,
-                "student_name": self.p_name.value.strip(),
-                "student_id": self.p_roll.value.strip(),
-                "section": section.strip(),
-                "semester": semester.strip(),
-                "institution": self.p_uni.value.strip(),
-                "department": self.p_dept.value.strip(),
-            },
-        )
+        gid = interaction.guild_id or self.guild_id
+        with db.guild_context(gid):
+            sec_raw = self.p_section.value.strip()
+            section, semester = (sec_raw.split("|", 1) + [""])[:2] if "|" in sec_raw else (sec_raw, "")
+            label = f"{self.p_name.value.strip()} ({self.p_roll.value.strip()})"
+            prof = db.update_profile(
+                self.prof_id,
+                {
+                    "label": label,
+                    "student_name": self.p_name.value.strip(),
+                    "student_id": self.p_roll.value.strip(),
+                    "section": section.strip(),
+                    "semester": semester.strip(),
+                    "institution": self.p_uni.value.strip(),
+                    "department": self.p_dept.value.strip(),
+                },
+            )
         if self.refresh_callback:
             await self.refresh_callback(interaction, self.prof_id)
         else:
@@ -499,17 +506,20 @@ class AddCourseModal(discord.ui.Modal, title="Add Saved Course"):
     c_inst = discord.ui.TextInput(label="Submitted To (Instructor)", placeholder="e.g. Sir Tanveer Ahmed", required=False)
     c_cite = discord.ui.TextInput(label="Default Citation Style", default="APA", required=False)
 
-    def __init__(self, refresh_callback=None):
+    def __init__(self, refresh_callback=None, guild_id: int | None = None):
         super().__init__()
         self.refresh_callback = refresh_callback
+        self.guild_id = guild_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        c = db.create_course(
-            self.c_code.value.strip(),
-            self.c_name.value.strip(),
-            self.c_inst.value.strip(),
-            self.c_cite.value.strip() or "APA",
-        )
+        gid = interaction.guild_id or self.guild_id
+        with db.guild_context(gid):
+            c = db.create_course(
+                self.c_code.value.strip(),
+                self.c_name.value.strip(),
+                self.c_inst.value.strip(),
+                self.c_cite.value.strip() or "APA",
+            )
         if self.refresh_callback:
             await self.refresh_callback(interaction)
         else:
@@ -524,22 +534,24 @@ class AddCourseModal(discord.ui.Modal, title="Add Saved Course"):
 # ---------------------------------------------------------------------------
 
 class AssignmentConfirmView(discord.ui.View):
-    def __init__(self, pid: int, bundle: dict[str, Any]):
+    def __init__(self, pid: int, bundle: dict[str, Any], guild_id: int | None = None):
         super().__init__(timeout=900)
         self.pid = pid
+        self.guild_id = guild_id
         self.brief = dict(bundle["brief"])
         self.doc_settings = dict(bundle["doc_settings"])
-        settings = db.get_public_settings()
-        self.mode = "auto"
-        self.humanize = bool(self.brief.get("humanize") or settings.get("default_humanize"))
-        self.template = self.doc_settings.get("template") or settings.get("default_template") or "hec_standard"
+        with db.guild_context(guild_id):
+            settings = db.get_public_settings()
+            self.mode = "auto"
+            self.humanize = bool(self.brief.get("humanize") or settings.get("default_humanize"))
+            self.template = self.doc_settings.get("template") or settings.get("default_template") or "hec_standard"
 
-        default_prof = db.get_default_profile()
-        profiles = db.list_profiles()
-        self.profile_id: int | None = (
-            default_prof["id"] if default_prof else (profiles[0]["id"] if profiles else None)
-        )
-        self._build_items()
+            default_prof = db.get_default_profile()
+            profiles = db.list_profiles()
+            self.profile_id: int | None = (
+                default_prof["id"] if default_prof else (profiles[0]["id"] if profiles else None)
+            )
+            self._build_items()
 
     def _missing_fields(self) -> list[str]:
         miss = []
@@ -554,8 +566,10 @@ class AssignmentConfirmView(discord.ui.View):
         return miss
 
     def build_embed(self) -> discord.Embed:
-        miss = self._missing_fields()
-        prof = db.get_profile(self.profile_id) if self.profile_id else None
+        with db.guild_context(self.guild_id):
+            miss = self._missing_fields()
+            prof = db.get_profile(self.profile_id) if self.profile_id else None
+            default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
         color = discord.Color.orange() if miss else discord.Color.from_rgb(37, 78, 219)
         em = discord.Embed(
             title=f"Verify Assignment Details — {self.brief.get('title') or 'Untitled'}",
@@ -570,7 +584,6 @@ class AssignmentConfirmView(discord.ui.View):
         em.add_field(name="Course / Subject", value=self.brief.get("subject") or "Not detected", inline=True)
         em.add_field(name="Section", value=self.brief.get("section") or (prof["section"] if prof else "") or "Not detected", inline=True)
         em.add_field(name="Submitted To", value=self.brief.get("instructor") or "Not detected", inline=True)
-        default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
         has_logo = bool((prof and prof.get("logo_filename")) or self.doc_settings.get("logo_filename") or default_logo)
         em.add_field(
             name="Submitted By (Profile)",
@@ -599,9 +612,11 @@ class AssignmentConfirmView(discord.ui.View):
 
     def _build_items(self) -> None:
         self.clear_items()
+        with db.guild_context(self.guild_id):
+            profiles = db.list_profiles()
+            courses = db.list_courses()
 
         # Row 0: Student Profile Selector
-        profiles = db.list_profiles()
         if profiles:
             opts = [
                 discord.SelectOption(
@@ -622,7 +637,7 @@ class AssignmentConfirmView(discord.ui.View):
                         self.profile_id = new_id
                         self._build_items()
                         await m_inter.response.edit_message(embed=self.build_embed(), view=self)
-                    await inter.response.send_modal(AddProfileModal(refresh_callback=_after_new))
+                    await inter.response.send_modal(AddProfileModal(refresh_callback=_after_new, guild_id=inter.guild_id or self.guild_id))
                     return
                 self.profile_id = int(val)
                 self._build_items()
@@ -632,7 +647,6 @@ class AssignmentConfirmView(discord.ui.View):
             self.add_item(sel)
 
         # Row 1: Saved Course Selector (if courses exist)
-        courses = db.list_courses()
         if courses:
             c_opts = [
                 discord.SelectOption(
@@ -646,7 +660,8 @@ class AssignmentConfirmView(discord.ui.View):
 
             async def _on_course(inter: discord.Interaction):
                 cid = int(csel.values[0])
-                match = next((x for x in db.list_courses() if x["id"] == cid), None)
+                with db.guild_context(inter.guild_id or self.guild_id):
+                    match = next((x for x in db.list_courses() if x["id"] == cid), None)
                 if match:
                     self.brief["course_code"] = match["course_code"]
                     self.brief["subject"] = match["course_name"]
@@ -682,7 +697,7 @@ class AssignmentConfirmView(discord.ui.View):
                     self.profile_id = new_id
                     self._build_items()
                     await m_inter.response.edit_message(embed=self.build_embed(), view=self)
-                await inter.response.send_modal(AddProfileModal(refresh_callback=_after_new))
+                await inter.response.send_modal(AddProfileModal(refresh_callback=_after_new, guild_id=inter.guild_id or self.guild_id))
 
             btn_prof.callback = _new_prof
             self.add_item(btn_prof)
@@ -726,6 +741,7 @@ class AssignmentConfirmView(discord.ui.View):
         btn_go = discord.ui.Button(label="Confirm & Generate (DOCX + PDF)", style=discord.ButtonStyle.success, row=3)
 
         async def _confirm_generate(inter: discord.Interaction):
+            gid = inter.guild_id or self.guild_id
             for child in self.children:
                 child.disabled = True  # type: ignore
             await inter.response.edit_message(
@@ -734,16 +750,18 @@ class AssignmentConfirmView(discord.ui.View):
                 view=self,
             )
             try:
-                res = await asyncio.to_thread(
-                    _sync_confirm_generate_export,
-                    self.pid,
-                    self.brief,
-                    self.profile_id,
-                    self.mode,
-                    self.humanize,
-                    self.template,
-                    False,
-                )
+                def _run_gen():
+                    with db.guild_context(gid):
+                        return _sync_confirm_generate_export(
+                            self.pid,
+                            self.brief,
+                            self.profile_id,
+                            self.mode,
+                            self.humanize,
+                            self.template,
+                            False,
+                        )
+                res = await asyncio.to_thread(_run_gen)
                 await _deliver_exports(inter.channel, inter.guild, res)
             except Exception as e:
                 await inter.followup.send(f"Generation failed: `{e}`")
@@ -761,15 +779,20 @@ def _sync_critic_improve_all(pid: int) -> dict[str, Any]:
 
 
 class PostExportView(discord.ui.View):
-    def __init__(self, pid: int):
+    def __init__(self, pid: int, guild_id: int | None = None):
         super().__init__(timeout=None)
         self.pid = pid
+        self.guild_id = guild_id
 
     @discord.ui.button(label="AI Rate & Improve Loop", style=discord.ButtonStyle.success)
     async def btn_critic_improve(self, inter: discord.Interaction, _btn: discord.ui.Button):
+        gid = inter.guild_id or self.guild_id
         await inter.response.defer(thinking=True)
         try:
-            res = await asyncio.to_thread(_sync_critic_improve_all, self.pid)
+            def _run():
+                with db.guild_context(gid):
+                    return _sync_critic_improve_all(self.pid)
+            res = await asyncio.to_thread(_run)
             await _deliver_exports(inter.channel, inter.guild, res, note="AI Critic graded & improved sections in loop:")
             await inter.followup.send("Improved DOCX + PDF posted below.", ephemeral=True)
         except Exception as e:
@@ -777,9 +800,13 @@ class PostExportView(discord.ui.View):
 
     @discord.ui.button(label="Humanize & Re-Export", style=discord.ButtonStyle.primary)
     async def btn_humanize(self, inter: discord.Interaction, _btn: discord.ui.Button):
+        gid = inter.guild_id or self.guild_id
         await inter.response.defer(thinking=True)
         try:
-            res = await asyncio.to_thread(_sync_reexport_only, self.pid, None, True)
+            def _run():
+                with db.guild_context(gid):
+                    return _sync_reexport_only(self.pid, None, True)
+            res = await asyncio.to_thread(_run)
             await _deliver_exports(inter.channel, inter.guild, res, note="Humanized (blader/humanizer) & re-exported:")
             await inter.followup.send("Humanized DOCX + PDF posted below.", ephemeral=True)
         except Exception as e:
@@ -787,19 +814,22 @@ class PostExportView(discord.ui.View):
 
     @discord.ui.button(label="Regenerate All", style=discord.ButtonStyle.secondary)
     async def btn_regen(self, inter: discord.Interaction, _btn: discord.ui.Button):
+        gid = inter.guild_id or self.guild_id
         await inter.response.defer(thinking=True)
         try:
-            bundle = _load_project_bundle(self.pid)
-            res = await asyncio.to_thread(
-                _sync_confirm_generate_export,
-                self.pid,
-                bundle["brief"],
-                None,
-                bundle["project"]["generation_mode"],
-                bundle["brief"]["humanize"],
-                bundle["doc_settings"].get("template") or "hec_standard",
-                True,
-            )
+            def _run():
+                with db.guild_context(gid):
+                    bundle = _load_project_bundle(self.pid)
+                    return _sync_confirm_generate_export(
+                        self.pid,
+                        bundle["brief"],
+                        None,
+                        bundle["project"]["generation_mode"],
+                        bundle["brief"]["humanize"],
+                        bundle["doc_settings"].get("template") or "hec_standard",
+                        True,
+                    )
+            res = await asyncio.to_thread(_run)
             await _deliver_exports(inter.channel, inter.guild, res, note="Regenerated & re-exported:")
             await inter.followup.send("Regenerated DOCX + PDF posted below.", ephemeral=True)
         except Exception as e:
@@ -829,7 +859,7 @@ async def _deliver_exports(channel: Any, guild: discord.Guild | None, res: dict[
     em.add_field(name="Course", value=f"{cfg.get('course_code') or ''} {cfg.get('course') or '—'}".strip(), inline=True)
     em.add_field(name="AI Score / QA", value=f"{score_txt} · {qa.get('total_words', 0)} words · QA: {qa_status}", inline=True)
 
-    await channel.send(embed=em, files=files, view=PostExportView(proj["id"]))
+    await channel.send(embed=em, files=files, view=PostExportView(proj["id"], guild_id=guild.id if guild else None))
 
     # Also log cleanly into #assignment-history if present
     if guild:
@@ -847,9 +877,16 @@ async def _deliver_exports(channel: Any, guild: discord.Guild | None, res: dict[
 # Control Panels for #student-profiles, #courses-info, #bot-settings
 # ---------------------------------------------------------------------------
 
+def _db_badge_text(guild_id: int | None) -> str:
+    if guild_id is None or str(guild_id) == str(db.PRIMARY_GUILD_ID):
+        return "Database: Primary Server DB (Isolated)"
+    return f"Database: Dedicated Server DB (guilds/{guild_id}/app.db)"
+
+
 class ProfilesPanelView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, guild_id: int | None = None):
         super().__init__(timeout=None)
+        self.guild_id = guild_id
         self._rebuild()
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
@@ -860,7 +897,8 @@ class ProfilesPanelView(discord.ui.View):
             await interaction.response.send_message(msg, ephemeral=True)
 
     def build_embed(self) -> discord.Embed:
-        profs = db.list_profiles()
+        with db.guild_context(self.guild_id):
+            profs = db.list_profiles()
         em = discord.Embed(
             title="Student Profiles Manager",
             description=(
@@ -884,20 +922,22 @@ class ProfilesPanelView(discord.ui.View):
                     ),
                     inline=False,
                 )
+        em.set_footer(text=_db_badge_text(self.guild_id))
         return em
 
     async def _safe_refresh(self, inter: discord.Interaction, confirm_note: str = "") -> None:
-        self._rebuild()
+        gid = inter.guild_id or self.guild_id
+        fresh = ProfilesPanelView(guild_id=gid)
         try:
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
             if confirm_note:
                 await inter.followup.send(confirm_note, ephemeral=True)
         except Exception:
             if not inter.response.is_done():
                 await inter.response.send_message(
                     confirm_note or "Updated student profiles.",
-                    embed=self.build_embed(),
-                    view=self,
+                    embed=fresh.build_embed(),
+                    view=fresh,
                     ephemeral=True,
                 )
 
@@ -911,10 +951,12 @@ class ProfilesPanelView(discord.ui.View):
         )
 
         async def _add(inter: discord.Interaction):
+            gid = inter.guild_id or self.guild_id
             async def _done(m_inter: discord.Interaction, new_id: int):
-                p = db.get_profile(new_id)
+                with db.guild_context(gid):
+                    p = db.get_profile(new_id)
                 await self._safe_refresh(m_inter, f"Created student profile **{p['label'] if p else new_id}**.")
-            await inter.response.send_modal(AddProfileModal(refresh_callback=_done))
+            await inter.response.send_modal(AddProfileModal(refresh_callback=_done, guild_id=gid))
 
         btn_add.callback = _add
         self.add_item(btn_add)
@@ -951,7 +993,8 @@ class ProfilesPanelView(discord.ui.View):
         btn_refresh.callback = _ref
         self.add_item(btn_refresh)
 
-        profs = db.list_profiles()
+        with db.guild_context(self.guild_id):
+            profs = db.list_profiles()
         if profs:
             # Row 1: Edit any profile
             esel = discord.ui.Select(
@@ -969,16 +1012,19 @@ class ProfilesPanelView(discord.ui.View):
             )
 
             async def _edit_prof(inter: discord.Interaction):
-                prof = db.get_profile(int(esel.values[0]))
+                gid = inter.guild_id or self.guild_id
+                with db.guild_context(gid):
+                    prof = db.get_profile(int(esel.values[0]))
                 if not prof:
                     await self._safe_refresh(inter, "Profile no longer exists.")
                     return
 
                 async def _done_edit(m_inter: discord.Interaction, pid: int):
-                    upd = db.get_profile(pid)
+                    with db.guild_context(gid):
+                        upd = db.get_profile(pid)
                     await self._safe_refresh(m_inter, f"Updated profile **{upd['label'] if upd else pid}**.")
 
-                await inter.response.send_modal(EditProfileModal(prof, refresh_callback=_done_edit))
+                await inter.response.send_modal(EditProfileModal(prof, refresh_callback=_done_edit, guild_id=gid))
 
             esel.callback = _edit_prof
             self.add_item(esel)
@@ -999,7 +1045,9 @@ class ProfilesPanelView(discord.ui.View):
             )
 
             async def _set_def(inter: discord.Interaction):
-                p = db.update_profile(int(sel.values[0]), {"is_default": True})
+                gid = inter.guild_id or self.guild_id
+                with db.guild_context(gid):
+                    p = db.update_profile(int(sel.values[0]), {"is_default": True})
                 await self._safe_refresh(inter, f"Set **{p['label'] if p else 'profile'}** as default student profile.")
 
             sel.callback = _set_def
@@ -1020,9 +1068,11 @@ class ProfilesPanelView(discord.ui.View):
             )
 
             async def _del(inter: discord.Interaction):
+                gid = inter.guild_id or self.guild_id
                 pid = int(dsel.values[0])
-                p = db.get_profile(pid)
-                db.delete_profile(pid)
+                with db.guild_context(gid):
+                    p = db.get_profile(pid)
+                    db.delete_profile(pid)
                 await self._safe_refresh(inter, f"Deleted student profile **{p['label'] if p else pid}**.")
 
             dsel.callback = _del
@@ -1030,10 +1080,12 @@ class ProfilesPanelView(discord.ui.View):
 
 
 class LogoAssignView(discord.ui.View):
-    def __init__(self, logo_filename: str):
+    def __init__(self, logo_filename: str, guild_id: int | None = None):
         super().__init__(timeout=300)
         self.logo_filename = logo_filename
-        profs = db.list_profiles()
+        self.guild_id = guild_id
+        with db.guild_context(guild_id):
+            profs = db.list_profiles()
         opts = [
             discord.SelectOption(
                 label="Apply to ALL Student Profiles + Default (Recommended)",
@@ -1049,34 +1101,33 @@ class LogoAssignView(discord.ui.View):
         )
 
         async def _assign(inter: discord.Interaction):
+            gid = inter.guild_id or self.guild_id
             val = sel.values[0]
-            db.update_settings({"default_student_details": {"logo_filename": self.logo_filename}})
-            if val == "all":
-                for p in db.list_profiles():
-                    db.update_profile(p["id"], {"logo_filename": self.logo_filename})
-                await inter.response.edit_message(
-                    content=f"University logo applied to **ALL student profiles** and saved as default (`{self.logo_filename}`).",
-                    view=None,
-                )
-            else:
-                pid = int(val)
-                p = db.update_profile(pid, {"logo_filename": self.logo_filename})
-                await inter.response.edit_message(
-                    content=f"University logo attached to **{p['label']}**.",
-                    view=None,
-                )
+            with db.guild_context(gid):
+                db.update_settings({"default_student_details": {"logo_filename": self.logo_filename}})
+                if val == "all":
+                    for p in db.list_profiles():
+                        db.update_profile(p["id"], {"logo_filename": self.logo_filename})
+                    msg = f"University logo applied to **ALL student profiles** and saved as default (`{self.logo_filename}`)."
+                else:
+                    pid = int(val)
+                    p = db.update_profile(pid, {"logo_filename": self.logo_filename})
+                    msg = f"University logo attached to **{p['label']}**."
+            await inter.response.edit_message(content=msg, view=None)
 
         sel.callback = _assign
         self.add_item(sel)
 
 
 class CoursesPanelView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, guild_id: int | None = None):
         super().__init__(timeout=None)
+        self.guild_id = guild_id
         self._rebuild()
 
     def build_embed(self) -> discord.Embed:
-        courses = db.list_courses()
+        with db.guild_context(self.guild_id):
+            courses = db.list_courses()
         em = discord.Embed(
             title="Saved Courses & Instructors",
             description="Saved courses auto-fill Course Code, Subject, Submitted To (Instructor), and Citation Style when you drop an assignment.",
@@ -1091,6 +1142,7 @@ class CoursesPanelView(discord.ui.View):
                     value=f"Submitted To: {c['instructor'] or '—'} · Citation: {c['citation_style']}",
                     inline=False,
                 )
+        em.set_footer(text=_db_badge_text(self.guild_id))
         return em
 
     def _rebuild(self):
@@ -1098,10 +1150,11 @@ class CoursesPanelView(discord.ui.View):
         btn_add = discord.ui.Button(label="+ Add Course", style=discord.ButtonStyle.success, custom_id="aam_crs_add", row=0)
 
         async def _add(inter: discord.Interaction):
+            gid = inter.guild_id or self.guild_id
             async def _done(m_inter: discord.Interaction):
-                self._rebuild()
-                await m_inter.response.edit_message(embed=self.build_embed(), view=self)
-            await inter.response.send_modal(AddCourseModal(refresh_callback=_done))
+                fresh = CoursesPanelView(guild_id=gid)
+                await m_inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
+            await inter.response.send_modal(AddCourseModal(refresh_callback=_done, guild_id=gid))
 
         btn_add.callback = _add
         self.add_item(btn_add)
@@ -1109,13 +1162,14 @@ class CoursesPanelView(discord.ui.View):
         btn_ref = discord.ui.Button(label="Refresh Courses", style=discord.ButtonStyle.secondary, custom_id="aam_crs_ref", row=0)
 
         async def _ref(inter: discord.Interaction):
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            fresh = CoursesPanelView(guild_id=inter.guild_id or self.guild_id)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
         btn_ref.callback = _ref
         self.add_item(btn_ref)
 
-        courses = db.list_courses()
+        with db.guild_context(self.guild_id):
+            courses = db.list_courses()
         if courses:
             dsel = discord.ui.Select(
                 placeholder="Remove a Saved Course…",
@@ -1125,25 +1179,29 @@ class CoursesPanelView(discord.ui.View):
             )
 
             async def _del(inter: discord.Interaction):
-                db.delete_course(int(dsel.values[0]))
-                self._rebuild()
-                await inter.response.edit_message(embed=self.build_embed(), view=self)
+                gid = inter.guild_id or self.guild_id
+                with db.guild_context(gid):
+                    db.delete_course(int(dsel.values[0]))
+                fresh = CoursesPanelView(guild_id=gid)
+                await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
             dsel.callback = _del
             self.add_item(dsel)
 
 
 class SettingsPanelView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, guild_id: int | None = None):
         super().__init__(timeout=None)
+        self.guild_id = guild_id
         self._rebuild()
 
     def build_embed(self) -> discord.Embed:
-        s = db.get_public_settings()
+        with db.guild_context(self.guild_id):
+            s = db.get_public_settings()
         fp = s["formatting_preferences"]
         em = discord.Embed(
             title="AI Assignment Maker — Bot & App Settings",
-            description="All controls synchronize live with the backend database.",
+            description="Settings below apply exclusively to this Discord server's isolated database.",
             color=discord.Color.from_rgb(37, 78, 219),
         )
         em.add_field(name="AI Provider / Model", value=f"`{s['ai_provider']}` / `{s['ai_model'] or llm.DEFAULT_GEMINI_MODEL}`", inline=True)
@@ -1159,11 +1217,13 @@ class SettingsPanelView(discord.ui.View):
             ),
             inline=False,
         )
+        em.set_footer(text=_db_badge_text(self.guild_id))
         return em
 
     def _rebuild(self):
         self.clear_items()
-        s = db.get_public_settings()
+        with db.guild_context(self.guild_id):
+            s = db.get_public_settings()
         fp = s["formatting_preferences"]
 
         # Row 0: Gemini Model Select
@@ -1178,9 +1238,11 @@ class SettingsPanelView(discord.ui.View):
         )
 
         async def _on_model(inter: discord.Interaction):
-            db.update_settings({"ai_provider": "gemini", "ai_model": msel.values[0]})
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            gid = inter.guild_id or self.guild_id
+            with db.guild_context(gid):
+                db.update_settings({"ai_provider": "gemini", "ai_model": msel.values[0]})
+            fresh = SettingsPanelView(guild_id=gid)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
         msel.callback = _on_model
         self.add_item(msel)
@@ -1197,9 +1259,11 @@ class SettingsPanelView(discord.ui.View):
         )
 
         async def _on_tpl(inter: discord.Interaction):
-            db.update_settings({"default_template": tsel.values[0]})
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            gid = inter.guild_id or self.guild_id
+            with db.guild_context(gid):
+                db.update_settings({"default_template": tsel.values[0]})
+            fresh = SettingsPanelView(guild_id=gid)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
         tsel.callback = _on_tpl
         self.add_item(tsel)
@@ -1213,9 +1277,12 @@ class SettingsPanelView(discord.ui.View):
         )
 
         async def _hum(inter: discord.Interaction):
-            db.update_settings({"default_humanize": not s["default_humanize"]})
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            gid = inter.guild_id or self.guild_id
+            with db.guild_context(gid):
+                cur = db.get_public_settings()
+                db.update_settings({"default_humanize": not cur["default_humanize"]})
+            fresh = SettingsPanelView(guild_id=gid)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
         btn_hum.callback = _hum
         self.add_item(btn_hum)
@@ -1228,9 +1295,12 @@ class SettingsPanelView(discord.ui.View):
         )
 
         async def _cov(inter: discord.Interaction):
-            db.update_settings({"formatting_preferences": {"cover_page": not fp.get("cover_page", True)}})
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            gid = inter.guild_id or self.guild_id
+            with db.guild_context(gid):
+                cur_fp = db.get_public_settings()["formatting_preferences"]
+                db.update_settings({"formatting_preferences": {"cover_page": not cur_fp.get("cover_page", True)}})
+            fresh = SettingsPanelView(guild_id=gid)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
         btn_cov.callback = _cov
         self.add_item(btn_cov)
@@ -1243,9 +1313,12 @@ class SettingsPanelView(discord.ui.View):
         )
 
         async def _toc(inter: discord.Interaction):
-            db.update_settings({"formatting_preferences": {"toc": not fp.get("toc", False)}})
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            gid = inter.guild_id or self.guild_id
+            with db.guild_context(gid):
+                cur_fp = db.get_public_settings()["formatting_preferences"]
+                db.update_settings({"formatting_preferences": {"toc": not cur_fp.get("toc", False)}})
+            fresh = SettingsPanelView(guild_id=gid)
+            await inter.response.edit_message(embed=fresh.build_embed(), view=fresh)
 
         btn_toc.callback = _toc
         self.add_item(btn_toc)
@@ -1253,9 +1326,13 @@ class SettingsPanelView(discord.ui.View):
         btn_test = discord.ui.Button(label="Test Gemini API", style=discord.ButtonStyle.primary, custom_id="aam_set_test", row=2)
 
         async def _test(inter: discord.Interaction):
+            gid = inter.guild_id or self.guild_id
             await inter.response.defer(ephemeral=True, thinking=True)
             try:
-                res = await asyncio.to_thread(llm.test_connection)
+                def _run():
+                    with db.guild_context(gid):
+                        return llm.test_connection()
+                res = await asyncio.to_thread(_run)
                 await inter.followup.send(f"OK: {res['message']}", ephemeral=True)
             except Exception as e:
                 await inter.followup.send(f"Connection failed: `{e}`", ephemeral=True)
@@ -1304,7 +1381,7 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
             if msg.author.id == bot.user.id and msg.embeds:
                 existing_msg = msg
                 break
-        v = view_cls()
+        v = view_cls(guild_id=guild.id)
         if existing_msg is not None:
             try:
                 await existing_msg.edit(embed=v.build_embed(), view=v)
@@ -1380,6 +1457,7 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
     ch_name = getattr(message.channel, "name", "")
+    gid = message.guild.id if message.guild else None
 
     # 1. University Logo drop inside #student-profiles
     if ch_name == CH_PROFILES and message.attachments:
@@ -1389,16 +1467,24 @@ async def on_message(message: discord.Message):
             data = await att.read()
             if data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8"):
                 out_name = f"logo_disc_{uuid.uuid4().hex[:10]}{ext}"
-                (db.ASSETS_DIR / out_name).write_bytes(data)
-                db.update_settings({"default_student_details": {"logo_filename": out_name}})
-                profs = db.list_profiles()
-                if not profs:
-                    await message.reply(f"University logo saved as **Default Logo** (`{out_name}`). It will automatically appear on every new cover page!")
-                elif len(profs) == 1:
-                    p = db.update_profile(profs[0]["id"], {"logo_filename": out_name})
-                    await message.reply(f"University logo saved to **{p['label']}** and set as default.")
+                with db.guild_context(gid):
+                    (db.active_assets_dir() / out_name).write_bytes(data)
+                    db.update_settings({"default_student_details": {"logo_filename": out_name}})
+                    profs = db.list_profiles()
+                    if not profs:
+                        reply_txt = f"University logo saved as **Default Logo** (`{out_name}`). It will automatically appear on every new cover page in this server!"
+                        view_obj = None
+                    elif len(profs) == 1:
+                        p = db.update_profile(profs[0]["id"], {"logo_filename": out_name})
+                        reply_txt = f"University logo saved to **{p['label']}** and set as default for this server."
+                        view_obj = None
+                    else:
+                        reply_txt = "Select which student profile(s) in this server should use this logo:"
+                        view_obj = LogoAssignView(out_name, guild_id=gid)
+                if view_obj is not None:
+                    await message.reply(reply_txt, view=view_obj)
                 else:
-                    await message.reply("Select which student profile(s) should use this logo:", view=LogoAssignView(out_name))
+                    await message.reply(reply_txt)
         return
 
     # 2. Main Output-Only Assignment Drop Zone (#assignments-drop)
@@ -1420,8 +1506,11 @@ async def on_message(message: discord.Message):
 
         status_msg = await message.reply("Analyzing assignment with Gemini AI…")
         try:
-            bundle = await asyncio.to_thread(_sync_create_and_analyze, filename, file_bytes, text_prompt)
-            view = AssignmentConfirmView(bundle["project"]["id"], bundle)
+            def _run_ana():
+                with db.guild_context(gid):
+                    return _sync_create_and_analyze(filename, file_bytes, text_prompt)
+            bundle = await asyncio.to_thread(_run_ana)
+            view = AssignmentConfirmView(bundle["project"]["id"], bundle, guild_id=gid)
             await status_msg.edit(content=None, embed=view.build_embed(), view=view)
         except Exception as e:
             await status_msg.edit(content=f"Analysis failed: `{e}`")
@@ -1439,9 +1528,9 @@ async def cmd_setup(inter: discord.Interaction):
     await inter.response.defer(ephemeral=True, thinking=True)
     created = await provision_guild_channels(inter.guild)
     msg = (
-        f"Created channels: {', '.join(created)} and posted all interactive control panels."
+        f"Created channels: {', '.join(created)} and posted all interactive control panels ({_db_badge_text(inter.guild_id)})."
         if created
-        else "All AI Assignment Maker channels and control panels are already set up!"
+        else f"Refreshed all interactive control panels for **{inter.guild.name}** ({_db_badge_text(inter.guild_id)})."
     )
     await inter.followup.send(msg, ephemeral=True)
 
@@ -1462,55 +1551,64 @@ async def cmd_logo(inter: discord.Interaction, image: discord.Attachment, apply_
         await inter.followup.send("Invalid or oversized image file (must be a valid PNG/JPG under 10 MB).", ephemeral=True)
         return
 
+    gid = inter.guild_id
     out_name = f"logo_disc_{uuid.uuid4().hex[:10]}{ext}"
-    (db.ASSETS_DIR / out_name).write_bytes(data)
-    db.update_settings({"default_student_details": {"logo_filename": out_name}})
+    with db.guild_context(gid):
+        (db.active_assets_dir() / out_name).write_bytes(data)
+        db.update_settings({"default_student_details": {"logo_filename": out_name}})
+        profs = db.list_profiles()
+        if apply_to_all:
+            for p in profs:
+                db.update_profile(p["id"], {"logo_filename": out_name})
 
-    profs = db.list_profiles()
     if apply_to_all:
-        for p in profs:
-            db.update_profile(p["id"], {"logo_filename": out_name})
         em = discord.Embed(
             title="University Logo Updated",
             description=(
                 f"Saved `{image.filename}` and applied it to **default settings**"
-                + (f" and all **{len(profs)} student profile(s)**." if profs else ".")
-                + "\nIt will appear centered below your university name on every generated title page."
+                + (f" and all **{len(profs)} student profile(s)**" if profs else "")
+                + " in this server.\nIt will appear centered below your university name on every generated title page."
             ),
             color=discord.Color.green(),
         )
         em.set_thumbnail(url=image.url)
+        em.set_footer(text=_db_badge_text(gid))
         await inter.followup.send(embed=em, ephemeral=True)
     elif profs:
-        await inter.followup.send("Choose which student profile(s) should use this university logo:", view=LogoAssignView(out_name), ephemeral=True)
+        await inter.followup.send(
+            "Choose which student profile(s) should use this university logo:",
+            view=LogoAssignView(out_name, guild_id=gid),
+            ephemeral=True,
+        )
     else:
-        await inter.followup.send(f"Saved `{image.filename}` as your **default university logo**.", ephemeral=True)
+        await inter.followup.send(f"Saved `{image.filename}` as your **default university logo** for this server.", ephemeral=True)
 
 
 @bot.tree.command(name="profiles", description="Manage multiple student profiles (Submitted By, Roll No, University Logo).")
 async def cmd_profiles(inter: discord.Interaction):
-    v = ProfilesPanelView()
+    v = ProfilesPanelView(guild_id=inter.guild_id)
     await inter.response.send_message(embed=v.build_embed(), view=v, ephemeral=True)
 
 
 @bot.tree.command(name="courses", description="Manage saved courses and instructors.")
 async def cmd_courses(inter: discord.Interaction):
-    v = CoursesPanelView()
+    v = CoursesPanelView(guild_id=inter.guild_id)
     await inter.response.send_message(embed=v.build_embed(), view=v, ephemeral=True)
 
 
 @bot.tree.command(name="settings", description="Control Gemini model, HEC template, Humanize, Cover Page, and TOC.")
 async def cmd_settings(inter: discord.Interaction):
-    v = SettingsPanelView()
+    v = SettingsPanelView(guild_id=inter.guild_id)
     await inter.response.send_message(embed=v.build_embed(), view=v, ephemeral=True)
 
 
 @bot.tree.command(name="history", description="Show recent generated assignments.")
 async def cmd_history(inter: discord.Interaction):
-    rows = db.q("SELECT id, title, subject, status, updated_at FROM assignment_projects ORDER BY updated_at DESC LIMIT 10")
+    with db.guild_context(inter.guild_id):
+        rows = db.q("SELECT id, title, subject, status, updated_at FROM assignment_projects ORDER BY updated_at DESC LIMIT 10")
     em = discord.Embed(title="Recent Assignments", color=discord.Color.from_rgb(37, 78, 219))
     if not rows:
-        em.description = "No assignments yet. Drop a file or paste instructions in `#assignments-drop`."
+        em.description = "No assignments yet in this server. Drop a file or paste instructions in `#assignments-drop`."
     else:
         for r in rows:
             em.add_field(
@@ -1518,6 +1616,7 @@ async def cmd_history(inter: discord.Interaction):
                 value=f"{r['subject'] or '—'} · `{r['status']}` · {r['updated_at'][:16].replace('T', ' ')}",
                 inline=False,
             )
+    em.set_footer(text=_db_badge_text(inter.guild_id))
     await inter.response.send_message(embed=em, ephemeral=True)
 
 

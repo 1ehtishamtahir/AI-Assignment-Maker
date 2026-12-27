@@ -18,6 +18,7 @@ All 13 stages:
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import uuid
@@ -1435,7 +1436,7 @@ def node_generate_section(state: WorkflowState) -> WorkflowState:
     errors: list[str] = []
     workers = min(3, len(targets))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_work, s): s for s in targets}
+        futures = {pool.submit(contextvars.copy_context().run, _work, s): s for s in targets}
         for fut in as_completed(futures):
             sid, text, critique, err = fut.result()
             completed += 1
@@ -1498,7 +1499,7 @@ def node_export_docx(state: WorkflowState) -> WorkflowState:
     cfg = db.jload(proj["doc_settings_json"], {})
     formats = state.get("export_formats") or ["docx", "pdf"]
 
-    base = db.EXPORTS_DIR / f"project_{pid}_{uuid.uuid4().hex[:8]}"
+    base = db.active_exports_dir() / f"project_{pid}_{uuid.uuid4().hex[:8]}"
     docx_path = base.with_suffix(".docx")
     export.build_docx(proj, sections, cfg, docx_path)
 

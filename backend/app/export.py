@@ -322,7 +322,7 @@ def _resolve_asset(filename: str) -> Path | None:
     if not filename:
         return None
     safe = Path(filename).name
-    p = db.ASSETS_DIR / safe
+    p = db.active_assets_dir() / safe
     return p if p.exists() and p.is_file() else None
 
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 IS_VERCEL = bool(os.environ.get("VERCEL"))
 DATA_DIR = (
@@ -18,6 +20,91 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 EXPORTS_DIR = DATA_DIR / "exports"
 ASSETS_DIR = DATA_DIR / "assets"
 DB_PATH = DATA_DIR / "app.db"
+
+# Primary Discord guild keeps using the default backend/data/app.db; every other Discord server
+# automatically gets its own completely isolated SQLite DB & storage under backend/data/guilds/<guild_id>/.
+PRIMARY_GUILD_ID = int(os.environ.get("PRIMARY_DISCORD_GUILD_ID", "1586756641620230234"))
+
+_CTX_DB_PATH: ContextVar[Path | None] = ContextVar("aam_db_path", default=None)
+_CTX_UPLOADS_DIR: ContextVar[Path | None] = ContextVar("aam_uploads_dir", default=None)
+_CTX_EXPORTS_DIR: ContextVar[Path | None] = ContextVar("aam_exports_dir", default=None)
+_CTX_ASSETS_DIR: ContextVar[Path | None] = ContextVar("aam_assets_dir", default=None)
+_INITIALIZED_GUILDS: set[str] = set()
+
+
+def active_db_path() -> Path:
+    return _CTX_DB_PATH.get() or DB_PATH
+
+
+def active_uploads_dir() -> Path:
+    return _CTX_UPLOADS_DIR.get() or UPLOADS_DIR
+
+
+def active_exports_dir() -> Path:
+    return _CTX_EXPORTS_DIR.get() or EXPORTS_DIR
+
+
+def active_assets_dir() -> Path:
+    return _CTX_ASSETS_DIR.get() or ASSETS_DIR
+
+
+@contextmanager
+def guild_context(guild_id: int | str | None) -> Iterator[None]:
+    """Bind the active async task / thread to an isolated per-server SQLite DB & file directory."""
+    if guild_id is None or str(guild_id).strip() == "" or str(guild_id) == str(PRIMARY_GUILD_ID):
+        yield
+        return
+
+    gid_str = "".join(ch for ch in str(guild_id) if ch.isalnum() or ch in "-_")
+    if not gid_str:
+        yield
+        return
+
+    g_root = DATA_DIR / "guilds" / gid_str
+    g_db = g_root / "app.db"
+    g_up = g_root / "uploads"
+    g_ex = g_root / "exports"
+    g_as = g_root / "assets"
+    for _d in (g_root, g_up, g_ex, g_as):
+        _d.mkdir(parents=True, exist_ok=True)
+
+    # Read ONLY AI provider/key from primary DB before switching context (never copy student profiles/courses/projects!)
+    need_seed = str(g_db) not in _INITIALIZED_GUILDS
+    primary_ai: dict[str, str] | None = None
+    if need_seed and not g_db.exists() and DB_PATH.exists():
+        try:
+            pcon = sqlite3.connect(DB_PATH, timeout=10)
+            pcon.row_factory = sqlite3.Row
+            prow = pcon.execute("SELECT ai_provider, ai_model, api_key, local_endpoint FROM user_settings WHERE id = 1").fetchone()
+            if prow:
+                primary_ai = dict(prow)
+            pcon.close()
+        except Exception:
+            primary_ai = None
+
+    t_db = _CTX_DB_PATH.set(g_db)
+    t_up = _CTX_UPLOADS_DIR.set(g_up)
+    t_ex = _CTX_EXPORTS_DIR.set(g_ex)
+    t_as = _CTX_ASSETS_DIR.set(g_as)
+    try:
+        if need_seed:
+            init()
+            if primary_ai and primary_ai.get("api_key"):
+                cur_s = get_raw_settings()
+                if not cur_s.get("api_key"):
+                    update_settings({
+                        "ai_provider": primary_ai.get("ai_provider") or "gemini",
+                        "ai_model": primary_ai.get("ai_model") or "gemini-3.8-flash",
+                        "api_key": primary_ai.get("api_key") or "",
+                        "local_endpoint": primary_ai.get("local_endpoint") or "",
+                    })
+            _INITIALIZED_GUILDS.add(str(g_db))
+        yield
+    finally:
+        _CTX_DB_PATH.reset(t_db)
+        _CTX_UPLOADS_DIR.reset(t_up)
+        _CTX_EXPORTS_DIR.reset(t_ex)
+        _CTX_ASSETS_DIR.reset(t_as)
 
 for _d in (DATA_DIR, UPLOADS_DIR, EXPORTS_DIR, ASSETS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -181,7 +268,7 @@ def now() -> str:
 
 
 def conn() -> sqlite3.Connection:
-    c = sqlite3.connect(DB_PATH, timeout=30)
+    c = sqlite3.connect(active_db_path(), timeout=30)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
     c.execute("PRAGMA busy_timeout = 15000")

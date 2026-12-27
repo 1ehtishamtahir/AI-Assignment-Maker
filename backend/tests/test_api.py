@@ -534,5 +534,45 @@ def test_deliverable_type_shared_context_and_critique_improve_endpoint():
     assert updated["quality_report"]["average_ai_score"] is not None
 
 
+def test_per_guild_database_isolation_zero_conflict():
+    """Verify two Discord servers get 100% isolated SQLite databases, profiles, courses, projects, and asset dirs."""
+    # Seed AI key in primary DB
+    db.update_settings({"ai_provider": "gemini", "ai_model": "gemini-3.8-flash", "api_key": "fake-key-123"})
+
+    # Server 1 (Primary Guild)
+    with db.guild_context(db.PRIMARY_GUILD_ID):
+        p1 = db.create_profile(label="Server1 Student", student_name="Ehtisham", student_id="S1-001", institution="UCP")
+        c1 = db.create_course("CS101", "Databases", "Dr. A")
+        assert db.active_db_path() == db.DB_PATH
+
+    # Server 2 (AI Assignment by Ehtisham — dedicated isolated DB!)
+    guild2 = 999888777666
+    with db.guild_context(guild2):
+        assert db.active_db_path() != db.DB_PATH
+        assert str(guild2) in str(db.active_db_path())
+        assert str(guild2) in str(db.active_assets_dir())
+        # Inherits ONLY AI API key/model, ZERO student profiles or courses from Server 1!
+        s2 = db.get_raw_settings()
+        assert s2["api_key"] == "fake-key-123"
+        assert db.list_profiles() == []
+        assert db.list_courses() == []
+
+        # Create separate profile & course in Server 2
+        db.create_profile(label="Server2 Student", student_name="Hafsa", student_id="S2-005", institution="NUST")
+        db.create_course("SE202", "Mobile Dev", "Prof. B")
+        assert len(db.list_profiles()) == 1
+        assert db.list_profiles()[0]["student_name"] == "Hafsa"
+
+    # Confirm Server 1 was NOT affected in any way
+    with db.guild_context(db.PRIMARY_GUILD_ID):
+        profs1 = db.list_profiles()
+        assert len(profs1) == 1
+        assert profs1[0]["id"] == p1["id"]
+        assert profs1[0]["student_name"] == "Ehtisham"
+        courses1 = db.list_courses()
+        assert len(courses1) == 1 and courses1[0]["id"] == c1["id"]
+
+
+
 
 
