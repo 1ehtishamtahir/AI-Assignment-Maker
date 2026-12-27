@@ -1415,12 +1415,31 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
             kw = {"overwrites": overwrites} if overwrites else {}
             ch = await guild.create_text_channel(name, category=cat, topic=topic, **kw)
             created.append(f"#{name}")
-        elif read_only and overwrites:
+        else:
             try:
-                await ch.set_permissions(guild.default_role, send_messages=False, add_reactions=False)
+                if ch.category_id != cat.id or ch.topic != topic:
+                    await ch.edit(category=cat, topic=topic)
+                if read_only and overwrites:
+                    await ch.set_permissions(guild.default_role, send_messages=False, add_reactions=False)
             except Exception:
                 pass
         channels[name] = ch
+
+    # On restricted public servers, remove any leftover admin-only channels (#bot-settings, #courses-info, #student-profiles)
+    if not is_primary:
+        for unwanted in (CH_SETTINGS, CH_COURSES, CH_PROFILES):
+            uch = discord.utils.get(guild.text_channels, name=unwanted)
+            if uch:
+                try:
+                    await uch.delete(reason="Restricted server mode: keep only #assignments-drop, #student-info, #assignment-history")
+                except Exception:
+                    pass
+        old_cat = discord.utils.get(guild.categories, name=CATEGORY_NAME)
+        if old_cat and len(old_cat.channels) == 0:
+            try:
+                await old_cat.delete(reason="Cleanup empty category after moving to AI Assignment by Ehtisham")
+            except Exception:
+                pass
 
     # Post OR live-refresh interactive panels so buttons NEVER go stale after bot restarts!
     async def _post_or_refresh(ch: discord.TextChannel, view_cls):
