@@ -361,20 +361,55 @@ class EditDetailsModal(discord.ui.Modal, title="Verify / Edit Assignment Details
 
 
 class AddProfileModal(discord.ui.Modal, title="Create Student Profile"):
-    p_name = discord.ui.TextInput(label="Submitted By (Student Full Name)", placeholder="e.g. Ehtisham Tahir", required=True)
-    p_roll = discord.ui.TextInput(label="Roll No. / Registration No.", placeholder="e.g. FA23-BCS-045", required=True)
-    p_section = discord.ui.TextInput(label="Section / Class & Semester", placeholder="e.g. ADPCS-3 | Fall 2026", required=False)
-    p_uni = discord.ui.TextInput(label="University / Institution Name", placeholder="e.g. University of Central Punjab", required=False)
-    p_dept = discord.ui.TextInput(label="Department / Faculty", placeholder="e.g. Faculty of IT & Computer Science", required=False)
-
     def __init__(self, refresh_callback=None):
         super().__init__()
         self.refresh_callback = refresh_callback
+        defaults = (db.get_public_settings().get("default_student_details") or {})
+        self.p_name = discord.ui.TextInput(
+            label="Submitted By (Student Full Name)",
+            placeholder="e.g. Muhammad Ehtisham Tahir",
+            required=True,
+            max_length=100,
+        )
+        self.p_roll = discord.ui.TextInput(
+            label="Roll No. / Registration No.",
+            placeholder="e.g. S3F25UASCS006",
+            required=True,
+            max_length=60,
+        )
+        self.p_section = discord.ui.TextInput(
+            label="Section | Semester (use | to separate)",
+            placeholder="e.g. ADPCS-3 | Fall 2025",
+            default=(
+                f"{defaults.get('section', '')} | {defaults.get('semester', '')}".strip(" |")
+                if (defaults.get("section") or defaults.get("semester"))
+                else ""
+            )[:80],
+            required=False,
+            max_length=80,
+        )
+        self.p_uni = discord.ui.TextInput(
+            label="University / Institution Name",
+            placeholder="e.g. University of Central Punjab",
+            default=str(defaults.get("institution") or "")[:100],
+            required=False,
+            max_length=100,
+        )
+        self.p_dept = discord.ui.TextInput(
+            label="Department / Faculty",
+            placeholder="e.g. Computer Science",
+            default=str(defaults.get("department") or "")[:100],
+            required=False,
+            max_length=100,
+        )
+        for item in (self.p_name, self.p_roll, self.p_section, self.p_uni, self.p_dept):
+            self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
         sec_raw = self.p_section.value.strip()
         section, semester = (sec_raw.split("|", 1) + [""])[:2] if "|" in sec_raw else (sec_raw, "")
         label = f"{self.p_name.value.strip()} ({self.p_roll.value.strip()})"
+        default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
         prof = db.create_profile(
             label=label,
             student_name=self.p_name.value.strip(),
@@ -383,12 +418,77 @@ class AddProfileModal(discord.ui.Modal, title="Create Student Profile"):
             semester=semester.strip(),
             institution=self.p_uni.value.strip(),
             department=self.p_dept.value.strip(),
+            logo_filename=default_logo,
         )
         if self.refresh_callback:
             await self.refresh_callback(interaction, prof["id"])
         else:
             await interaction.response.send_message(
-                f"Saved student profile **{prof['label']}** (`#{prof['id']}`). Upload a logo image in `#{CH_PROFILES}` to attach a university logo.",
+                f"Saved student profile **{prof['label']}** (`#{prof['id']}`). Use `/logo` or drop a logo in `#{CH_PROFILES}` to customize its logo.",
+                ephemeral=True,
+            )
+
+
+class EditProfileModal(discord.ui.Modal, title="Edit Student Profile"):
+    def __init__(self, prof: dict[str, Any], refresh_callback=None):
+        super().__init__()
+        self.prof_id = int(prof["id"])
+        self.refresh_callback = refresh_callback
+        sec_sem = f"{prof.get('section', '')} | {prof.get('semester', '')}".strip(" |")
+        self.p_name = discord.ui.TextInput(
+            label="Submitted By (Student Full Name)",
+            default=str(prof.get("student_name") or "")[:100],
+            required=True,
+            max_length=100,
+        )
+        self.p_roll = discord.ui.TextInput(
+            label="Roll No. / Registration No.",
+            default=str(prof.get("student_id") or "")[:60],
+            required=True,
+            max_length=60,
+        )
+        self.p_section = discord.ui.TextInput(
+            label="Section | Semester (use | to separate)",
+            default=sec_sem[:80],
+            required=False,
+            max_length=80,
+        )
+        self.p_uni = discord.ui.TextInput(
+            label="University / Institution Name",
+            default=str(prof.get("institution") or "")[:100],
+            required=False,
+            max_length=100,
+        )
+        self.p_dept = discord.ui.TextInput(
+            label="Department / Faculty",
+            default=str(prof.get("department") or "")[:100],
+            required=False,
+            max_length=100,
+        )
+        for item in (self.p_name, self.p_roll, self.p_section, self.p_uni, self.p_dept):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        sec_raw = self.p_section.value.strip()
+        section, semester = (sec_raw.split("|", 1) + [""])[:2] if "|" in sec_raw else (sec_raw, "")
+        label = f"{self.p_name.value.strip()} ({self.p_roll.value.strip()})"
+        prof = db.update_profile(
+            self.prof_id,
+            {
+                "label": label,
+                "student_name": self.p_name.value.strip(),
+                "student_id": self.p_roll.value.strip(),
+                "section": section.strip(),
+                "semester": semester.strip(),
+                "institution": self.p_uni.value.strip(),
+                "department": self.p_dept.value.strip(),
+            },
+        )
+        if self.refresh_callback:
+            await self.refresh_callback(interaction, self.prof_id)
+        else:
+            await interaction.response.send_message(
+                f"Updated student profile **{prof['label'] if prof else label}**.",
                 ephemeral=True,
             )
 
@@ -399,6 +499,10 @@ class AddCourseModal(discord.ui.Modal, title="Add Saved Course"):
     c_inst = discord.ui.TextInput(label="Submitted To (Instructor)", placeholder="e.g. Sir Tanveer Ahmed", required=False)
     c_cite = discord.ui.TextInput(label="Default Citation Style", default="APA", required=False)
 
+    def __init__(self, refresh_callback=None):
+        super().__init__()
+        self.refresh_callback = refresh_callback
+
     async def on_submit(self, interaction: discord.Interaction):
         c = db.create_course(
             self.c_code.value.strip(),
@@ -406,10 +510,13 @@ class AddCourseModal(discord.ui.Modal, title="Add Saved Course"):
             self.c_inst.value.strip(),
             self.c_cite.value.strip() or "APA",
         )
-        await interaction.response.send_message(
-            f"Saved course **{c['course_code']} — {c['course_name']}** (Instructor: {c['instructor'] or '—'}).",
-            ephemeral=True,
-        )
+        if self.refresh_callback:
+            await self.refresh_callback(interaction)
+        else:
+            await interaction.response.send_message(
+                f"Saved course **{c['course_code']} — {c['course_name']}** (Instructor: {c['instructor'] or '—'}).",
+                ephemeral=True,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +534,11 @@ class AssignmentConfirmView(discord.ui.View):
         self.humanize = bool(self.brief.get("humanize") or settings.get("default_humanize"))
         self.template = self.doc_settings.get("template") or settings.get("default_template") or "hec_standard"
 
+        default_prof = db.get_default_profile()
         profiles = db.list_profiles()
-        self.profile_id: int | None = profiles[0]["id"] if profiles else None
+        self.profile_id: int | None = (
+            default_prof["id"] if default_prof else (profiles[0]["id"] if profiles else None)
+        )
         self._build_items()
 
     def _missing_fields(self) -> list[str]:
@@ -742,13 +852,20 @@ class ProfilesPanelView(discord.ui.View):
         super().__init__(timeout=None)
         self._rebuild()
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        msg = f"Profile action error: `{error}`"
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
     def build_embed(self) -> discord.Embed:
         profs = db.list_profiles()
         em = discord.Embed(
             title="Student Profiles Manager",
             description=(
-                "Create multiple student profiles (Submitted By, Roll No, Section, University, Department).\n"
-                "To attach a **University Logo**, drop any PNG/JPG image directly into this channel!"
+                "Create, edit, switch default, or delete student profiles (Submitted By, Roll No, Section, Semester, University, Department).\n"
+                "To attach a **University Logo**, run **`/logo`** or drop any PNG/JPG image directly into this channel!"
             ),
             color=discord.Color.from_rgb(37, 78, 219),
         )
@@ -756,29 +873,58 @@ class ProfilesPanelView(discord.ui.View):
             em.add_field(name="No Profiles Yet", value="Click **+ Add Student Profile** below to create your first profile.", inline=False)
         else:
             for p in profs[:10]:
-                tag = " (Default)" if p["is_default"] else ""
-                logo_txt = "Logo set" if p["logo_filename"] else "No logo"
+                tag = " ★ Default" if p["is_default"] else ""
+                logo_txt = "Logo set ✓" if p["logo_filename"] else "No logo"
+                sec_sem = " · ".join(x for x in (p.get("section"), p.get("semester")) if x) or "—"
                 em.add_field(
-                    name=f"#{p['id']} {p['label']}{tag}",
-                    value=f"University: {p['institution'] or '—'} · Section: {p['section'] or '—'} · {logo_txt}",
+                    name=f"#{p['id']} {p['student_name']} ({p['student_id']}){tag}",
+                    value=(
+                        f"University: **{p['institution'] or '—'}** · Dept: {p['department'] or '—'}\n"
+                        f"Section / Semester: {sec_sem} · {logo_txt}"
+                    ),
                     inline=False,
                 )
         return em
 
+    async def _safe_refresh(self, inter: discord.Interaction, confirm_note: str = "") -> None:
+        self._rebuild()
+        try:
+            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            if confirm_note:
+                await inter.followup.send(confirm_note, ephemeral=True)
+        except Exception:
+            if not inter.response.is_done():
+                await inter.response.send_message(
+                    confirm_note or "Updated student profiles.",
+                    embed=self.build_embed(),
+                    view=self,
+                    ephemeral=True,
+                )
+
     def _rebuild(self):
         self.clear_items()
-        btn_add = discord.ui.Button(label="+ Add Student Profile", style=discord.ButtonStyle.success, row=0)
+        btn_add = discord.ui.Button(
+            label="+ Add Student Profile",
+            style=discord.ButtonStyle.success,
+            custom_id="aam_prof_add",
+            row=0,
+        )
 
         async def _add(inter: discord.Interaction):
-            async def _done(m_inter: discord.Interaction, _new_id: int):
-                self._rebuild()
-                await m_inter.response.edit_message(embed=self.build_embed(), view=self)
+            async def _done(m_inter: discord.Interaction, new_id: int):
+                p = db.get_profile(new_id)
+                await self._safe_refresh(m_inter, f"Created student profile **{p['label'] if p else new_id}**.")
             await inter.response.send_modal(AddProfileModal(refresh_callback=_done))
 
         btn_add.callback = _add
         self.add_item(btn_add)
 
-        btn_logo = discord.ui.Button(label="Upload University Logo", style=discord.ButtonStyle.primary, row=0)
+        btn_logo = discord.ui.Button(
+            label="Upload University Logo",
+            style=discord.ButtonStyle.primary,
+            custom_id="aam_prof_logo",
+            row=0,
+        )
 
         async def _logo_hint(inter: discord.Interaction):
             await inter.response.send_message(
@@ -792,41 +938,92 @@ class ProfilesPanelView(discord.ui.View):
         btn_logo.callback = _logo_hint
         self.add_item(btn_logo)
 
-        btn_refresh = discord.ui.Button(label="Refresh List", style=discord.ButtonStyle.secondary, row=0)
+        btn_refresh = discord.ui.Button(
+            label="Refresh List",
+            style=discord.ButtonStyle.secondary,
+            custom_id="aam_prof_refresh",
+            row=0,
+        )
 
         async def _ref(inter: discord.Interaction):
-            self._rebuild()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            await self._safe_refresh(inter)
 
         btn_refresh.callback = _ref
         self.add_item(btn_refresh)
 
         profs = db.list_profiles()
         if profs:
-            sel = discord.ui.Select(
-                placeholder="Set Default Student Profile…",
-                options=[discord.SelectOption(label=p["label"][:95], value=str(p["id"]), default=p["is_default"]) for p in profs[:25]],
+            # Row 1: Edit any profile
+            esel = discord.ui.Select(
+                placeholder="Edit a Student Profile (Name, Roll No, Section, Uni)…",
+                custom_id="aam_prof_edit_sel",
+                options=[
+                    discord.SelectOption(
+                        label=f"Edit #{p['id']} {p['student_name']} ({p['student_id']})"[:95],
+                        value=str(p["id"]),
+                        description=f"{p['institution'] or 'University'} · {p['section'] or 'No section'}"[:95],
+                    )
+                    for p in profs[:25]
+                ],
                 row=1,
             )
 
+            async def _edit_prof(inter: discord.Interaction):
+                prof = db.get_profile(int(esel.values[0]))
+                if not prof:
+                    await self._safe_refresh(inter, "Profile no longer exists.")
+                    return
+
+                async def _done_edit(m_inter: discord.Interaction, pid: int):
+                    upd = db.get_profile(pid)
+                    await self._safe_refresh(m_inter, f"Updated profile **{upd['label'] if upd else pid}**.")
+
+                await inter.response.send_modal(EditProfileModal(prof, refresh_callback=_done_edit))
+
+            esel.callback = _edit_prof
+            self.add_item(esel)
+
+            # Row 2: Set Default Student Profile
+            sel = discord.ui.Select(
+                placeholder="Set Default Student Profile…",
+                custom_id="aam_prof_default_sel",
+                options=[
+                    discord.SelectOption(
+                        label=f"{'★ ' if p['is_default'] else ''}{p['student_name']} ({p['student_id']})"[:95],
+                        value=str(p["id"]),
+                        description=f"{p['section'] or 'No section'} · {p['institution'] or 'No uni'}"[:95],
+                    )
+                    for p in profs[:25]
+                ],
+                row=2,
+            )
+
             async def _set_def(inter: discord.Interaction):
-                db.update_profile(int(sel.values[0]), {"is_default": True})
-                self._rebuild()
-                await inter.response.edit_message(embed=self.build_embed(), view=self)
+                p = db.update_profile(int(sel.values[0]), {"is_default": True})
+                await self._safe_refresh(inter, f"Set **{p['label'] if p else 'profile'}** as default student profile.")
 
             sel.callback = _set_def
             self.add_item(sel)
 
+            # Row 3: Delete a Student Profile
             dsel = discord.ui.Select(
                 placeholder="Delete a Student Profile…",
-                options=[discord.SelectOption(label=f"Delete #{p['id']} {p['label']}"[:95], value=str(p["id"])) for p in profs[:25]],
-                row=2,
+                custom_id="aam_prof_delete_sel",
+                options=[
+                    discord.SelectOption(
+                        label=f"Delete #{p['id']} {p['student_name']} ({p['student_id']})"[:95],
+                        value=str(p["id"]),
+                    )
+                    for p in profs[:25]
+                ],
+                row=3,
             )
 
             async def _del(inter: discord.Interaction):
-                db.delete_profile(int(dsel.values[0]))
-                self._rebuild()
-                await inter.response.edit_message(embed=self.build_embed(), view=self)
+                pid = int(dsel.values[0])
+                p = db.get_profile(pid)
+                db.delete_profile(pid)
+                await self._safe_refresh(inter, f"Deleted student profile **{p['label'] if p else pid}**.")
 
             dsel.callback = _del
             self.add_item(dsel)
@@ -898,15 +1095,18 @@ class CoursesPanelView(discord.ui.View):
 
     def _rebuild(self):
         self.clear_items()
-        btn_add = discord.ui.Button(label="+ Add Course", style=discord.ButtonStyle.success, row=0)
+        btn_add = discord.ui.Button(label="+ Add Course", style=discord.ButtonStyle.success, custom_id="aam_crs_add", row=0)
 
         async def _add(inter: discord.Interaction):
-            await inter.response.send_modal(AddCourseModal())
+            async def _done(m_inter: discord.Interaction):
+                self._rebuild()
+                await m_inter.response.edit_message(embed=self.build_embed(), view=self)
+            await inter.response.send_modal(AddCourseModal(refresh_callback=_done))
 
         btn_add.callback = _add
         self.add_item(btn_add)
 
-        btn_ref = discord.ui.Button(label="Refresh Courses", style=discord.ButtonStyle.secondary, row=0)
+        btn_ref = discord.ui.Button(label="Refresh Courses", style=discord.ButtonStyle.secondary, custom_id="aam_crs_ref", row=0)
 
         async def _ref(inter: discord.Interaction):
             self._rebuild()
@@ -919,6 +1119,7 @@ class CoursesPanelView(discord.ui.View):
         if courses:
             dsel = discord.ui.Select(
                 placeholder="Remove a Saved Course…",
+                custom_id="aam_crs_del_sel",
                 options=[discord.SelectOption(label=f"Remove {c['course_code']} — {c['course_name']}"[:95], value=str(c["id"])) for c in courses[:25]],
                 row=1,
             )
@@ -968,6 +1169,7 @@ class SettingsPanelView(discord.ui.View):
         # Row 0: Gemini Model Select
         msel = discord.ui.Select(
             placeholder="Select Gemini AI Model…",
+            custom_id="aam_set_model",
             options=[
                 discord.SelectOption(label=lbl, value=mid, default=(mid == (s["ai_model"] or llm.DEFAULT_GEMINI_MODEL)))
                 for mid, lbl in MODELS
@@ -986,6 +1188,7 @@ class SettingsPanelView(discord.ui.View):
         # Row 1: Default Template Select
         tsel = discord.ui.Select(
             placeholder="Select Default Document Template…",
+            custom_id="aam_set_tpl",
             options=[
                 discord.SelectOption(label=lbl, value=tid, default=(tid == s["default_template"]))
                 for tid, lbl in TEMPLATES
@@ -1005,6 +1208,7 @@ class SettingsPanelView(discord.ui.View):
         btn_hum = discord.ui.Button(
             label=f"Default Humanize: {'ON' if s['default_humanize'] else 'OFF'}",
             style=discord.ButtonStyle.success if s["default_humanize"] else discord.ButtonStyle.secondary,
+            custom_id="aam_set_hum",
             row=2,
         )
 
@@ -1019,6 +1223,7 @@ class SettingsPanelView(discord.ui.View):
         btn_cov = discord.ui.Button(
             label=f"Cover Page: {'ON' if fp.get('cover_page', True) else 'OFF'}",
             style=discord.ButtonStyle.secondary,
+            custom_id="aam_set_cov",
             row=2,
         )
 
@@ -1033,6 +1238,7 @@ class SettingsPanelView(discord.ui.View):
         btn_toc = discord.ui.Button(
             label=f"TOC: {'ON' if fp.get('toc', False) else 'OFF'}",
             style=discord.ButtonStyle.secondary,
+            custom_id="aam_set_toc",
             row=2,
         )
 
@@ -1044,7 +1250,7 @@ class SettingsPanelView(discord.ui.View):
         btn_toc.callback = _toc
         self.add_item(btn_toc)
 
-        btn_test = discord.ui.Button(label="Test Gemini API", style=discord.ButtonStyle.primary, row=2)
+        btn_test = discord.ui.Button(label="Test Gemini API", style=discord.ButtonStyle.primary, custom_id="aam_set_test", row=2)
 
         async def _test(inter: discord.Interaction):
             await inter.response.defer(ephemeral=True, thinking=True)
@@ -1091,24 +1297,29 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
             created.append(f"#{name}")
         channels[name] = ch
 
-    # Post interactive panels in empty management channels
-    async def _post_if_empty(ch: discord.TextChannel, view_cls):
-        has_bot_msg = False
-        async for msg in ch.history(limit=10):
-            if msg.author.id == bot.user.id:
-                has_bot_msg = True
+    # Post OR live-refresh interactive panels in management channels so buttons NEVER go stale after bot restarts!
+    async def _post_or_refresh(ch: discord.TextChannel, view_cls):
+        existing_msg = None
+        async for msg in ch.history(limit=15):
+            if msg.author.id == bot.user.id and msg.embeds:
+                existing_msg = msg
                 break
-        if not has_bot_msg:
-            v = view_cls()
-            m = await ch.send(embed=v.build_embed(), view=v)
+        v = view_cls()
+        if existing_msg is not None:
             try:
-                await m.pin()
+                await existing_msg.edit(embed=v.build_embed(), view=v)
+                return
             except Exception:
                 pass
+        m = await ch.send(embed=v.build_embed(), view=v)
+        try:
+            await m.pin()
+        except Exception:
+            pass
 
-    await _post_if_empty(channels[CH_PROFILES], ProfilesPanelView)
-    await _post_if_empty(channels[CH_COURSES], CoursesPanelView)
-    await _post_if_empty(channels[CH_SETTINGS], SettingsPanelView)
+    await _post_or_refresh(channels[CH_PROFILES], ProfilesPanelView)
+    await _post_or_refresh(channels[CH_COURSES], CoursesPanelView)
+    await _post_or_refresh(channels[CH_SETTINGS], SettingsPanelView)
 
     # Short welcome card in #assignments-drop only once
     drop = channels[CH_DROP]
@@ -1134,6 +1345,12 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
 @bot.event
 async def on_ready():
     print(f"[Discord Bot] Logged in as {bot.user} (ID: {bot.user.id}) in {len(bot.guilds)} server(s)")
+    # Register persistent views so buttons/dropdowns stay live across bot restarts
+    for view_cls in (ProfilesPanelView, CoursesPanelView, SettingsPanelView):
+        try:
+            bot.add_view(view_cls())
+        except Exception as e:
+            print(f"[Discord Bot] Persistent view registration warning ({view_cls.__name__}): {e}")
     try:
         synced = await bot.tree.sync()
         print(f"[Discord Bot] Synced {len(synced)} slash command(s)")
@@ -1143,8 +1360,7 @@ async def on_ready():
     for guild in bot.guilds:
         try:
             created = await provision_guild_channels(guild)
-            if created:
-                print(f"[Discord Bot] Provisioned {', '.join(created)} in {guild.name}")
+            print(f"[Discord Bot] Refreshed interactive panels in {guild.name}" + (f" (created {', '.join(created)})" if created else ""))
         except Exception as e:
             print(f"[Discord Bot] Could not auto-provision {guild.name}: {e}")
 
