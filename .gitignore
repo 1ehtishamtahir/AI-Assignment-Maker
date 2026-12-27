@@ -1,0 +1,20 @@
+# Dependencies & builds
+node_modules/
+.next/
+out/
+.vercel/
+tsconfig.tsbuildinfo
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local SQLite database, uploaded assignments, logos, and exports (NEVER commit user data/API keys!)
+backend/data/
+data/
+.env
+.env.*
+!.env.example

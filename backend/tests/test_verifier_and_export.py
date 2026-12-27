@@ -1,0 +1,286 @@
+"""Tests for Programmatic Verification Layer, Internal Consistency Audit, Fail/Retry, and Publication-Grade DOCX."""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import docx
+import pytest
+from docx.oxml.ns import qn
+
+from app import db, export, llm, verifier, workflow
+
+
+def test_graph_verifier_exact_greedy_astar_divergence_and_mutation():
+    q = (
+        "Graph edges (two-way): S–A: 2, S–B: 4, A–C: 2, B–C: 1, C–G: 3, A–G: 7.\n"
+        "Heuristic: h(S) = 5, h(A) = 4, h(B) = 3, h(C) = 2, h(G) = 0.\n"
+        "Increase the cost of edge S–B from 4 to 5 and re-run Greedy."
+    )
+    gt = verifier.compute_verified_ground_truth(q)
+    g = gt["graph"]
+    assert g["greedy"]["path"] == ["S", "B", "C", "G"]
+    assert g["greedy"]["cost"] == 8
+    assert g["astar"]["path"] == ["S", "A", "C", "G"]
+    assert g["astar"]["cost"] == 7
+    assert g["divergence_node"] == "S"
+    assert g["h_star"] == {"G": 0, "C": 3, "B": 4, "A": 5, "S": 7}
+    assert g["admissibility"]["is_admissible"] is True
+    assert g["consistency"]["is_consistent"] is True
+    assert len(g["mutations"]) == 1
+    assert g["mutations"][0]["greedy_path_changed"] is False
+    assert g["mutations"][0]["greedy_cost_changed"] is True
+    assert g["mutations"][0]["greedy"]["cost"] == 9
+
+
+def test_graph_verifier_catches_inadmissible_heuristic():
+    q = (
+        "Edges: S-A: 2, A-G: 3, S-G: 10.\n"
+        "Heuristics: h(S) = 5, h(A) = 6, h(G) = 0."
+    )
+    g = verifier.solve_graph_problem(q)
+    assert g["h_star"]["A"] == 3
+    assert g["admissibility"]["is_admissible"] is False
+    assert g["admissibility"]["inadmissible_nodes"] == ["A"]
+
+
+def test_nqueens_verifier_exact_pairs_and_move():
+    q = (
+        "4-Queens board configuration is [2, 4, 1, 3].\n"
+        "Move the queen in column 4 to row 2 and check all pairs involving column 4."
+    )
+    nq = verifier.solve_nqueens_problem(q)
+    assert nq["initial"]["h"] == 0
+    assert nq["move"]["new_board"] == [2, 4, 1, 2]
+    # (1,2)-(4,2) same row; (2,4)-(4,2) diagonal |4-2|==|2-4|==2; (3,1)-(4,2) diagonal |1-2|==|3-4|==1 => 3 pairs!
+    assert nq["move"]["new_h"] == 3
+    assert nq["move"]["verdict"] == "got worse"
+
+
+def test_consistency_audit_catches_contradictions():
+    q_graph = (
+        "Edges: S-A: 2, S-B: 4, A-C: 2, B-C: 1, C-G: 3, A-G: 7.\n"
+        "Heuristic: h(S) = 5, h(A) = 4, h(B) = 3, h(C) = 2, h(G) = 0."
+    )
+    gt_graph = verifier.compute_verified_ground_truth(q_graph)
+
+    # Swapped h(n) and h*(n) columns + wrong divergence node (B instead of S)
+    bad_graph_text = (
+        "Greedy went wrong at node B because of heuristics.\n\n"
+        "| Node | h(n) | h*(n) | Admissible |\n"
+        "| --- | --- | --- |\n"
+        "| S | 7 | 5 | Yes |\n"
+    )
+    errs = verifier.audit_section_output(bad_graph_text, gt_graph)
+    assert any("swapped h(n) and h*(n)" in e for e in errs)
+    assert any("admissibility contradiction" in e for e in errs)
+    assert any("divergence node is S" in e for e in errs)
+
+    # Boolean contradiction in N-Queens table (Diagonal Attack = Yes, Attacking = No) + wrong h count
+    q_nq = "4-Queens board is [1, 2, 4, 3]."
+    gt_nq = verifier.compute_verified_ground_truth(q_nq)
+    assert gt_nq["initial"]["h"] == 2 if "initial" in gt_nq else gt_nq["nqueens"]["initial"]["h"] == 2
+    bad_nq_text = (
+        "Initial h = 1.\n\n"
+        "| Pair | Same Row | Diagonal Attack | Attacking |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Q1 vs Q2 | No | Yes | No |\n"
+    )
+    nq_errs = verifier.audit_section_output(bad_nq_text, gt_nq)
+    assert any("boolean contradiction" in e for e in nq_errs)
+    assert any("contradicting verified h = 2" in e for e in nq_errs)
+
+    # Placeholder text caught
+    ph_errs = verifier.audit_section_output("TODO: [Insert diagram] right-click and select Update Field.")
+    assert any("placeholder" in e.lower() for e in ph_errs)
+
+
+def test_proofreading_unicode_and_duplicate_stutter():
+    raw = "The the search process ocess moves S->B and checks h(n) <= h*(n) and a != b => done."
+    clean = verifier.proofread_text(raw)
+    assert "The search process moves" in clean
+    assert "process ocess" not in clean
+    assert "S → B" in clean
+    assert "h(n) ≤ h*(n)" in clean
+    assert "a ≠ b ⇒ done." in clean
+
+
+def test_safe_python_sandbox_allows_math_and_blocks_unsafe():
+    out = verifier.safe_exec_python("import math\nprint(math.factorial(5))")
+    assert out == "120"
+    with pytest.raises(ValueError):
+        verifier.safe_exec_python("import os\nprint(os.getcwd())")
+    with pytest.raises(ValueError):
+        verifier.safe_exec_python("open('secret.txt')")
+
+
+def test_auto_retry_on_qa_failure(monkeypatch):
+    q_nq = "4-Queens board is [1, 2, 4, 3]. Evaluate all pairs."
+    calls = {"n": 0}
+
+    def _fake_complete(system, prompt, json_mode=False, timeout=180, attachments=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # First attempt has boolean contradiction + wrong h
+            return (
+                "Initial h = 1.\n\n"
+                "| Pair | Same Row | Diagonal Attack | Attacking |\n"
+                "| --- | --- | --- | --- |\n"
+                "| Q1 vs Q2 | No | Yes | No |\n"
+            )
+        # Second attempt receives QA feedback and fixes it!
+        assert "PREVIOUS DRAFT FAILED AUTOMATED QA AUDIT" in prompt
+        return (
+            "Initial h = 2.\n\n"
+            "| Pair | Same Row | Diagonal Attack | Attacking |\n"
+            "| --- | --- | --- | --- |\n"
+            "| Q1 vs Q2 | No | Yes | Yes |\n"
+            "| Q3 vs Q4 | No | Yes | Yes |\n"
+        )
+
+    monkeypatch.setattr(llm, "active_model_label", lambda: ("gemini", "gemini-2.5-flash"))
+    monkeypatch.setattr(llm, "complete", _fake_complete)
+
+    text, errs = workflow._generate_verified_section_text(
+        "solve",
+        {"title": "N-Queens", "subject": "AI"},
+        {"question_number": "1", "source_text": q_nq},
+        1,
+        humanize=False,
+    )
+    assert calls["n"] == 2
+    assert errs == []
+    assert "Initial h = 2." in text
+
+
+def test_publication_grade_docx_toc_and_tables(tmp_path):
+    out = tmp_path / "pub.docx"
+    sections = [
+        {
+            "question_number": "1",
+            "heading": "Search Algorithms",
+            "edited_text": (
+                "The the search process ocess compares S->A and checks h(n) <= h*(n).\n\n"
+                "| Algorithm | Path | Cost | Optimal |\n"
+                "| --- | --- | --- | --- |\n"
+                "| Greedy | S->B->C->G | 8 | No |\n"
+                "| **A* Search** | S->A->C->G | 7 | Yes |\n"
+            ),
+            "generated_text": "",
+        },
+        {
+            "question_number": "2",
+            "heading": "Heuristic Admissibility",
+            "edited_text": "All nodes satisfy h(n) <= h*(n).",
+            "generated_text": "",
+        },
+    ]
+    export.build_docx(
+        {"title": "AI Assignment 2", "subject": "Artificial Intelligence"},
+        sections,
+        {
+            "template": "hec_standard",
+            "institution": "UCP Lahore",
+            "student_name": "Ehtisham",
+            "cover_page": True,
+            "toc": True,
+            "page_numbers": True,
+        },
+        out,
+    )
+
+    doc = docx.Document(str(out))
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+
+    # 1. Zero Update Field placeholders anywhere in DOCX
+    assert "Update Field" not in all_text
+    assert "right-click" not in all_text.lower()
+    # 2. Proofread text & Unicode symbols
+    assert "process ocess" not in all_text
+    assert "The search process compares" in all_text
+    assert "S → A" in all_text or "S\u00A0→\u00A0A" in all_text
+    assert "h(n) ≤ h*(n)" in all_text or "h(n)\u00A0≤\u00A0h*(n)" in all_text
+    # 3. Heading keep_with_next enabled
+    assert doc.styles["Heading 1"].paragraph_format.keep_with_next is True
+    # 4. TOC table populated with real section titles and numeric page numbers
+    toc_table = doc.tables[1]  # table 0 is cover metadata, table 1 is TOC
+    toc_text = "\n".join(c.text for r in toc_table.rows for c in r.cells)
+    assert "Search Algorithms" in toc_text
+    assert "Heuristic Admissibility" in toc_text
+    # 5. Content table has fixed layout, cell padding, cantSplit on all rows, tblHeader on row 0
+    content_table = doc.tables[-1]
+    tbl_pr = content_table._tbl.tblPr
+    layout = tbl_pr.find(qn("w:tblLayout"))
+    assert layout is not None and layout.get(qn("w:type")) == "fixed"
+    assert tbl_pr.find(qn("w:tblCellMar")) is not None
+    assert content_table.rows[0]._tr.trPr.find(qn("w:tblHeader")) is not None
+    for row in content_table.rows:
+        assert row._tr.trPr.find(qn("w:cantSplit")) is not None
+    # Table cell arrows converted to Unicode and A* preserved cleanly
+    row2_cells = [c.text.replace("\u00A0", " ") for c in content_table.rows[2].cells]
+    assert row2_cells[0] == "A* Search"
+    assert "→" in row2_cells[1]
+
+
+def test_admissibility_only_graph_and_code_block_preservation(tmp_path):
+    # 1. Graph without "S" (X-Y-G admissibility question): start must NEVER equal goal G!
+    q = (
+        "Check a classmate's heuristic: is it admissible? Edges two-way: X–Y: 1, Y– G: 2, X–G: 4.\n"
+        "Heuristics: h(X) = 2, h(Y) = 3, h(G) = 0. Compute h*(n) from every node to the goal G."
+    )
+    gt = verifier.compute_verified_ground_truth(q)
+    g = gt["graph"]
+    assert g["goal"] == "G"
+    assert g["start"] != "G"
+    assert g["h_star"] == {"G": 0, "Y": 2, "X": 3}
+    assert g["admissibility"]["is_admissible"] is False
+    assert g["admissibility"]["inadmissible_nodes"] == ["Y"]
+    # Prose mentioning optimal cost 2 for Y->G must NOT trigger false optimal cost 0 error
+    errs = verifier.audit_section_output("For node Y, the optimal cost to goal G is 2, while h(Y) = 3.", gt)
+    assert errs == []
+
+    # 2. Code blocks & inline code preserved verbatim by proofread_text, no XML URL false positives,
+    #    clean monospace box & heading deduplication in DOCX!
+    coding_md = (
+        "## Question 1: App Screens Requirement\n\n"
+        "### 1\n. Activity Setup\n\n"
+        "Open `LoginActivity.kt` and verify `x <= 5` while prose arrows S->G become Unicode.\n\n"
+        "```kotlin\n"
+        "val check = { x: Int -> if (x <= 5 && x != 0) true else false }\n"
+        "```\n\n"
+        "```xml\n"
+        "<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n"
+        "```\n"
+    )
+    proofed = verifier.proofread_text(coding_md)
+    assert "### 1. Activity Setup" in proofed
+    assert "x: Int -> if (x <= 5 && x != 0)" in proofed  # Kotlin syntax preserved!
+    assert "S → G" in proofed  # Prose arrow upgraded!
+    assert "`x <= 5`" in proofed  # Inline code preserved!
+
+    # Android XML namespace URL inside code block must NOT trigger citation warning
+    warns = workflow.review_section_text(proofed, {}, 1)
+    assert not any("unverified URL" in w for w in warns)
+
+    # Export DOCX and confirm deduplicated Heading 1, monospace code box, and clean inline code
+    out = tmp_path / "code.docx"
+    export.build_docx(
+        {"title": "Android Assessment", "subject": "Mobile App Dev"},
+        [{"question_number": "1", "heading": "Question 1", "edited_text": coding_md, "generated_text": ""}],
+        {"template": "hec_standard", "cover_page": False},
+        out,
+    )
+    doc = docx.Document(str(out))
+    h1s = [p.text for p in doc.paragraphs if p.style.name == "Heading 1"]
+    assert h1s == ["Question 1: App Screens Requirement"]
+    # No duplicate Heading 2 repeating Question 1
+    assert not any("Question 1" in p.text for p in doc.paragraphs if p.style.name == "Heading 2")
+    # Inline backticks stripped cleanly
+    prose_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "LoginActivity.kt" in prose_text
+    assert "`LoginActivity.kt`" not in prose_text
+    # Code blocks rendered inside shaded Consolas tables
+    code_tables = [t for t in doc.tables if "x: Int ->" in t.cell(0, 0).text]
+    assert len(code_tables) == 1
+    assert code_tables[0].cell(0, 0).paragraphs[0].runs[0].font.name == "Consolas"
+
