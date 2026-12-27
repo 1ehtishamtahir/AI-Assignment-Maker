@@ -125,6 +125,18 @@ def proofread_text(text: str) -> str:
         inner = inner.replace(r"\%", "%").replace(r"\_", "_").replace(r"\,", " ")
         return inner.strip()
 
+    def _clean_inline_dollar(m: re.Match) -> str:
+        inner = m.group(1)
+        # Do NOT strip $ signs from currency spans ($50,000 ... $12,000) or MIPS registers ($t1 ... $t2)
+        if re.match(r"^\d", inner.strip()):
+            return m.group(0)
+        if re.match(r"^(?:[tTsSaAvV][0-9]|[sS]p|[fF]p|[rR]a|[gG]p|zero)\b", inner) and len(inner.split()) > 2:
+            return m.group(0)
+        if not re.search(r"[\\=^_<>+]|^[A-Za-z](?:\([A-Za-z0-9,]+\))?$|^[A-Za-z][–—\-][A-Za-z](?::\s*\d+)?$", inner.strip()):
+            if len(inner.split()) > 3:
+                return m.group(0)
+        return _clean_math(m)
+
     for idx, part in enumerate(fence_parts):
         if idx % 2 == 1:
             # Inside fenced code block — fix only obvious LLM mid-identifier newline splits (e.g. Restaurant_\nID)
@@ -139,8 +151,8 @@ def proofread_text(text: str) -> str:
         trail_nl = "\n" if part.endswith("\n") else ""
         chunk = re.sub(r"\$\$(.+?)\$\$", _clean_math, part, flags=re.S)
         chunk = re.sub(
-            r"(?<!\\)\$(?!\d+(?:\.\d+)?\b\s*(?:to|and|or|,|\.|million|billion|k\b))([^$\n]+?)\$",
-            _clean_math,
+            r"(?<!\\)(?<!\()\$(?!\d|\))([^$\n]+?)(?<!\()\$(?!\d|\))",
+            _clean_inline_dollar,
             chunk,
         )
         for pat, rep in _LATEX_REPLACEMENTS:
@@ -171,9 +183,10 @@ def proofread_text(text: str) -> str:
                     seg = re.sub(r"\s*>=\s*", " ≥ ", seg)
                     seg = re.sub(r"\s*!=\s*", " ≠ ", seg)
                     seg = re.sub(r"\s*\+/-\s*", " ± ", seg)
+                    # Strip genuine duplicate words ("the the", "The the") but preserve ALL-CAPS opcodes ("and AND")
                     seg = re.sub(
-                        r"\b(the|a|an|of|to|in|is|are|was|were|and|or|for|that|this|with|by|as|on|at|from|be|it)\s+\1\b",
-                        r"\1",
+                        r"\b(the|a|an|of|to|in|is|are|was|were|and|or|for|that|this|with|by|as|on|at|from|be|it)\s+(\1)\b",
+                        lambda m: m.group(0) if (m.group(2).isupper() and not m.group(1).isupper()) else m.group(1),
                         seg,
                         flags=re.I,
                     )
@@ -969,11 +982,11 @@ def audit_section_output(text: str, ground_truth: dict[str, Any] | None = None) 
     if not clean:
         return ["Section content is empty."]
 
-    # 1. Placeholder & leaked raw artifact checks (skip fenced code blocks!)
+    # 1. Placeholder & leaked raw artifact checks (skip fenced code blocks & currency amounts like $36,363 + $41,322!)
     prose_only = re.sub(r"```[^\n]*\n[\s\S]*?```", "", clean)
     if re.search(r"right-click and select Update Field|\[Insert [^\]]+\]|\bTODO\b|\bTBD\b|_____", prose_only, re.I):
         errors.append("Contains unfilled placeholder text or raw field instructions.")
-    if re.search(r"(?<!\\)\$[^$\n]+\$|\\rightarrow|\\implies|\\text\{", prose_only):
+    if re.search(r"(?<!\\)(?<!\()\$(?!\d|\))(?!(?:[tTsSaAvV][0-9]|[sS]p|[fF]p|[rR]a|[gG]p)\b)[^$\n|]{1,80}(?<!\()\$(?!\d|\))|\\rightarrow|\\implies|\\text\{|\\frac\{", prose_only):
         errors.append("Contains raw LaTeX syntax instead of clean Unicode math.")
     if re.search(r"^\s*(?:SUBMITTED\s+TO|ASSIGNMENT\s+NO\.|UNIVERSITY\s+OF)\b", prose_only, re.I | re.M):
         errors.append("Leaked cover-page header inside section body.")

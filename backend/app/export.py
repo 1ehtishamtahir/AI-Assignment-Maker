@@ -407,34 +407,55 @@ def _add_inline_runs(
     font_size: float,
     color_rgb: RGBColor,
     force_bold: bool = False,
+    force_italic: bool = False,
 ) -> None:
-    tokens = INLINE_TOKEN_RE.split(text)
+    def _emit_code(code_txt: str, bold: bool, italic: bool) -> None:
+        r = par.add_run(code_txt)
+        _set_font_all_scripts(r, "Consolas")
+        r.font.size = Pt(max(9.5, font_size - 1.5))
+        r.font.color.rgb = color_rgb
+        if bold:
+            r.bold = True
+        if italic:
+            r.italic = True
+
+    def _emit_text(txt: str, bold: bool, italic: bool) -> None:
+        r = par.add_run(txt)
+        _set_font_all_scripts(r, font_name)
+        r.font.size = Pt(font_size)
+        r.font.color.rgb = color_rgb
+        if bold:
+            r.bold = True
+        if italic:
+            r.italic = True
+
+    tokens = INLINE_TOKEN_RE.split(text or "")
     for tok in tokens:
         if not tok:
             continue
         if tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
-            r = par.add_run(tok[1:-1])
-            _set_font_all_scripts(r, "Consolas")
-            r.font.size = Pt(max(9.5, font_size - 1.5))
-            r.font.color.rgb = color_rgb
-            if force_bold:
-                r.bold = True
-            continue
-        if tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
-            r = par.add_run(tok[2:-2])
-            r.bold = True
+            _emit_code(tok[1:-1], force_bold, force_italic)
+        elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
+            # Recursively render nested `inline code` inside **bold** (e.g. **Abstract Class (`Vehicle`):**)
+            inner = tok[2:-2]
+            for sub in re.split(r"(`[^`\n]+`)", inner):
+                if not sub:
+                    continue
+                if sub.startswith("`") and sub.endswith("`") and len(sub) > 2:
+                    _emit_code(sub[1:-1], True, force_italic)
+                else:
+                    _emit_text(sub, True, force_italic)
         elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
-            r = par.add_run(tok[1:-1])
-            r.italic = True
-            if force_bold:
-                r.bold = True
+            inner = tok[1:-1]
+            for sub in re.split(r"(`[^`\n]+`)", inner):
+                if not sub:
+                    continue
+                if sub.startswith("`") and sub.endswith("`") and len(sub) > 2:
+                    _emit_code(sub[1:-1], force_bold, True)
+                else:
+                    _emit_text(sub, force_bold, True)
         else:
-            r = par.add_run(tok)
-            if force_bold:
-                r.bold = True
-        _set_font_all_scripts(r, font_name)
-        r.font.size = Pt(font_size)
-        r.font.color.rgb = color_rgb
+            _emit_text(tok, force_bold, force_italic)
 
 
 def _estimate_toc_entries(
@@ -834,13 +855,19 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
         if heading_style == "modern" and not is_hec:
             _add_bottom_border(h_par, "E5E7EB", "4")
 
+        h2_size = 13.0 if is_hec else (font_size + 2)
+        h3_size = 12.0 if is_hec else (font_size + 1)
+        h_color = accent_rgb if heading_style == "modern" else body_rgb
+
         for b_idx, (kind, payload) in enumerate(blocks):
             if kind == "h2":
-                h2 = doc.add_heading(payload, level=2)
+                h2 = doc.add_heading("", level=2)
                 h2.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                _add_inline_runs(h2, str(payload), font_name, h2_size, h_color, force_bold=True)
             elif kind == "h3":
-                h3 = doc.add_heading(payload, level=3)
+                h3 = doc.add_heading("", level=3)
                 h3.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                _add_inline_runs(h3, str(payload), font_name, h3_size, h_color, force_bold=True, force_italic=is_hec)
             elif kind == "code":
                 lang_lbl = (payload.get("lang") or "").strip().upper()
                 has_lang = bool(lang_lbl)
@@ -1102,7 +1129,18 @@ def convert_to_pdf(
     title_style = ParagraphStyle("HECTitle", parent=h1_style, fontSize=18, alignment=TA_CENTER, spaceAfter=12)
 
     def _rl_markup(raw_txt: str) -> str:
-        """Convert inline **bold**, *italic*, and `code` cleanly to ReportLab XML markup."""
+        """Convert inline **bold**, *italic*, and `code` (including nested `code` inside **bold**) to ReportLab XML."""
+        def _sub_code(inner: str) -> str:
+            res_p: list[str] = []
+            for sub in re.split(r"(`[^`\n]+`)", inner):
+                if not sub:
+                    continue
+                if sub.startswith("`") and sub.endswith("`") and len(sub) > 2:
+                    res_p.append(f'<font name="Courier" size="10">{escape(sub[1:-1])}</font>')
+                else:
+                    res_p.append(escape(sub))
+            return "".join(res_p)
+
         parts = INLINE_TOKEN_RE.split(raw_txt or "")
         out_p: list[str] = []
         for tok in parts:
@@ -1111,9 +1149,9 @@ def convert_to_pdf(
             if tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
                 out_p.append(f'<font name="Courier" size="10">{escape(tok[1:-1])}</font>')
             elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
-                out_p.append(f"<b>{escape(tok[2:-2])}</b>")
+                out_p.append(f"<b>{_sub_code(tok[2:-2])}</b>")
             elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
-                out_p.append(f"<i>{escape(tok[1:-1])}</i>")
+                out_p.append(f"<i>{_sub_code(tok[1:-1])}</i>")
             else:
                 out_p.append(escape(tok))
         return "".join(out_p)
@@ -1171,7 +1209,7 @@ def convert_to_pdf(
         story.append(Spacer(1, 4))
         for kind, payload in parse_blocks(sec.get("edited_text") or sec.get("generated_text") or ""):
             if kind in ("h2", "h3"):
-                story.append(Paragraph(escape(str(payload)), h2_style))
+                story.append(Paragraph(_rl_markup(str(payload)), h2_style))
             elif kind == "code":
                 story.append(Preformatted(payload.get("code") or "", code_style))
                 story.append(Spacer(1, 6))

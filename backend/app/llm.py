@@ -14,6 +14,14 @@ from . import db
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_CHAIN = (
+    DEFAULT_GEMINI_MODEL,
+    FALLBACK_GEMINI_MODEL,
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+)
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 
 CURATED_GEMINI_MODELS = [
     {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Recommended — Latest & Multimodal)"},
@@ -110,22 +118,43 @@ def complete(
             if json_mode:
                 body["generationConfig"] = {"responseMimeType": "application/json"}
 
-            # Try selected model with backoff on transient 429/500/503; if still overloaded, fall back to stable defaults
+            # Smart multi-model failover: skip daily-exhausted models immediately and fail over cleanly
+            now_ts = time.time()
             models_to_try = [m]
-            for fb in (DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+            for fb in GEMINI_FALLBACK_CHAIN:
                 if fb not in models_to_try:
                     models_to_try.append(fb)
+            # Prefer non-cooled-down models first, keeping cooled-down ones only as last resort
+            active_models = [cm for cm in models_to_try if _MODEL_COOLDOWN_UNTIL.get(cm, 0.0) <= now_ts]
+            ordered_models = active_models or models_to_try
 
             last_err: Exception | None = None
-            for cand_model in models_to_try:
+            for cand_model in ordered_models:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
                 for attempt in range(3):
                     try:
                         r = httpx.post(url, json=body, headers={"x-goog-api-key": key}, timeout=timeout)
+                        if r.status_code == 404:
+                            _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 1800
+                            last_err = httpx.HTTPStatusError("HTTP 404", request=r.request, response=r)
+                            break
                         if r.status_code in (429, 500, 502, 503, 504):
                             last_err = httpx.HTTPStatusError(
                                 f"HTTP {r.status_code}", request=r.request, response=r
                             )
+                            resp_txt = r.text or ""
+                            # Daily Free-Tier exhaustion -> 30m cooldown & immediate failover
+                            if r.status_code == 429 and (
+                                "PerDay" in resp_txt
+                                or "per day" in resp_txt.lower()
+                                or re.search(r"retry in \d+h", resp_txt, re.I)
+                            ):
+                                _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 1800
+                                break
+                            # Per-minute RPM limit -> short 25s cooldown & fail over to next model
+                            if r.status_code == 429 and ("per minute" in resp_txt.lower() or "PerMinute" in resp_txt):
+                                _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 25
+                                break
                             if attempt < 2:
                                 time.sleep(1.5 * (attempt + 1))
                                 continue

@@ -504,4 +504,45 @@ def test_formatting_regression_code_fences_dates_1col_tables_headings_and_toc(tm
     assert "PAGEREF _toc_sec_1" in toc_xml
 
 
+def test_supertest_50_edge_cases_nested_code_currency_mips_and_calculus(tmp_path):
+    """Regression test locking in edge cases discovered by the 50-assignment multi-subject super test."""
+    # 1. Calculus "profit function" must classify as math_algorithm, NOT programming_code
+    assert workflow._detect_deliverable_type(
+        "A company's daily profit function is P(x) = -2x^2 + 120x - 800. Compute P'(x) and maximum profit."
+    ) == "math_algorithm"
+
+    # 2. Finance currency ($36,363.64 + $41,322.31), table headers ($), MIPS registers ($t1, $t2), and opcode "and AND"
+    md = (
+        "## Implementation using `OrderedDict`\n\n"
+        "- **Abstract Class (`Vehicle`):** Uses `calculateRental(int days)`.\n"
+        "- Instruction 3 (`LW`) reads $t2 and writes to $t3, and AND reads $t3 and $t1.\n\n"
+        "| Year | Cash Inflow ($) | Present Value ($) |\n"
+        "| --- | --- | --- |\n"
+        "| 1 | $40,000 | $36,363.64 |\n\n"
+        "NPV = $36,363.64 + $41,322.31 = $77,685.95.\n"
+    )
+    proofed = verifier.proofread_text(md)
+    assert "$t2" in proofed and "$t3" in proofed
+    assert "and AND" in proofed
+    assert "$36,363.64 + $41,322.31 = $77,685.95" in proofed
+    # Must pass QA audit with ZERO false LaTeX errors
+    assert verifier.audit_section_output(proofed, None) == []
+
+    # 3. DOCX renders nested `code` inside **bold** and inside Heading 2 with ZERO raw backticks
+    out = tmp_path / "edge50.docx"
+    export.build_docx(
+        {"title": "Edge Cases", "subject": "Mixed"},
+        [{"question_number": "1", "heading": "Question 1", "edited_text": md, "generated_text": ""}],
+        {"template": "hec_standard", "cover_page": False},
+        out,
+    )
+    doc = docx.Document(str(out))
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "`" not in all_text
+    assert "**" not in all_text
+    assert "Implementation using OrderedDict" in all_text
+    assert "Abstract Class (Vehicle):" in all_text
+
+
+
 

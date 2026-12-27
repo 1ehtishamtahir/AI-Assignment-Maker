@@ -156,8 +156,25 @@ export function parseMarkdownBlocks(text: string): Block[] {
   return out;
 }
 
+function InlineCodeAware({ text }: { text: string }) {
+  const subs = text.split(/(`[^`\n]+`)/g);
+  return (
+    <>
+      {subs.map((sub, i) =>
+        sub.startsWith("`") && sub.endsWith("`") && sub.length > 2 ? (
+          <code key={i} className="rounded bg-stone-100 px-1 py-0.5 font-mono text-[0.88em] text-black">
+            {sub.slice(1, -1)}
+          </code>
+        ) : (
+          <React.Fragment key={i}>{sub}</React.Fragment>
+        )
+      )}
+    </>
+  );
+}
+
 function InlineText({ text, pureBlack }: { text: string; pureBlack?: boolean }) {
-  // Support `inline code`, **A* Search** bold (allows single * inside **), and never treat A* as italic!
+  // Support `inline code`, **A* Search** bold (including nested `code` inside **...**), and never treat A* as italic!
   const parts = text.split(
     /(`[^`\n]+`|\*\*(?!\s)(?:(?!\*\*).)+?(?<!\s)\*\*|(?<!\w)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\w))/g
   );
@@ -178,12 +195,16 @@ function InlineText({ text, pureBlack }: { text: string; pureBlack?: boolean }) 
         if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
           return (
             <strong key={idx} className={`font-semibold ${pureBlack ? "text-black" : "text-ink"}`}>
-              {part.slice(2, -2)}
+              <InlineCodeAware text={part.slice(2, -2)} />
             </strong>
           );
         }
         if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
-          return <em key={idx}>{part.slice(1, -1)}</em>;
+          return (
+            <em key={idx}>
+              <InlineCodeAware text={part.slice(1, -1)} />
+            </em>
+          );
         }
         return <React.Fragment key={idx}>{part}</React.Fragment>;
       })}
@@ -221,14 +242,14 @@ export function RenderedMarkdown({
         if (b.kind === "h2") {
           return (
             <h3 key={idx} className={`pt-3 text-base font-bold text-left ${pureBlack ? "text-black" : "text-ink"}`}>
-              {b.value}
+              <InlineText text={b.value} pureBlack={pureBlack} />
             </h3>
           );
         }
         if (b.kind === "h3") {
           return (
             <h4 key={idx} className={`pt-2 text-sm font-bold italic text-left ${pureBlack ? "text-black" : "text-ink"}`}>
-              {b.value}
+              <InlineText text={b.value} pureBlack={pureBlack} />
             </h4>
           );
         }

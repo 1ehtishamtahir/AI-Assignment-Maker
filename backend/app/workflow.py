@@ -169,6 +169,9 @@ SHARED SCENARIO / FULL ASSIGNMENT CONTEXT:
 QUESTION {qnum}:
 {question}
 
+PROGRAMMATICALLY VERIFIED GROUND TRUTH (100% EXACT — TRUST THIS OVER MENTAL MATH):
+{verified_block}
+
 PROGRAMMATIC QA AUDIT ERRORS (if any):
 {qa_errors}
 
@@ -180,13 +183,21 @@ def _detect_deliverable_type(text: str) -> str:
     low = (text or "").lower()
     if re.search(r"\b(create\s+table|alter\s+table|select\s+|insert\s+into|foreign\s+key|primary\s+key|ddl|dml|sql|ms\s+access|\.accdb|mysql|postgresql|database|normalization|er\s+diagram)\b", low):
         return "sql_database"
-    if re.search(r"\b(kotlin|java|python|c\+\+|javascript|typescript|android|activity|xml\s+layout|react|html|css|function|class\s+\w+|api\s+endpoint|implement\s+a\s+program)\b", low):
+    if re.search(r"\b(kotlin|java|python|c\+\+|javascript|typescript|android|activity|xml\s+layout|react|html|css|class\s+\w+|api\s+endpoint|implement\s+a\s+program|refactor\s+the\s+following|linked\s+list|lrucache)\b", low):
         return "programming_code"
-    if re.search(r"\b(a\*|greedy\s+best-first|heuristic|dijkstra|n-queen|admissible|bfs|dfs|minimax|alpha-beta|bayes|probability|matrix|recurrence|calculate|compute\s+the)\b", low):
+    if re.search(
+        r"\b(a\*|greedy\s+best-first|heuristic|dijkstra|n-queen|\d-queen|admissible|bfs|dfs|minimax|alpha-beta|"
+        r"bayes|probability|matrix|eigenvalue|determinant|derivative|integral|critical\s+point|recurrence|"
+        r"z-test|t-test|confidence\s+interval|entropy|information\s+gain|rsa\b|karnaugh|k-map|kirchhoff|thevenin|"
+        r"vlsm|subnet|fcfs|sjf|round\s+robin|page\s+fault|banker'?s\s+algorithm|mips\s+pipeline|"
+        r"net\s+present\s+value|npv|payback\s+period|price\s+elasticity|equilibrium\s+price|projectile|limiting\s+reagent|"
+        r"profit\s+function|calculate|compute)\b",
+        low,
+    ):
         return "math_algorithm"
-    if re.search(r"\b(case\s+study|swot|porter|pestle|strategic\s+analysis|business\s+model)\b", low):
+    if re.search(r"\b(case\s+study|swot|porter|pestle|strategic\s+analysis|business\s+model|irac\s+method)\b", low):
         return "case_study_analysis"
-    if re.search(r"\b(essay|literature\s+review|critically\s+discuss|evaluate\s+the\s+impact)\b", low):
+    if re.search(r"\b(essay|literature\s+review|critically\s+discuss|evaluate\s+the\s+impact|literary\s+analysis)\b", low):
         return "essay_theory"
     return "mixed"
 
@@ -630,6 +641,7 @@ def critique_and_score_section(
     deliverable_type: str,
     q_deliverable: str,
     qa_errors: list[str],
+    verified_block: str = "",
 ) -> dict[str, Any]:
     """AI Professor/Critic grades the generated answer out of 10 and provides exact fix instructions."""
     provider, _ = llm.active_model_label()
@@ -650,6 +662,7 @@ def critique_and_score_section(
         shared_context=(shared_context or "(none)")[:10000],
         qnum=sec.get("question_number", "1"),
         question=(sec.get("source_text") or "")[:4000],
+        verified_block=(verified_block or "None")[:4000],
         qa_errors="\n- ".join(qa_errors) if qa_errors else "None",
         draft=(draft or "")[:12000],
     )
@@ -805,7 +818,7 @@ def _generate_verified_section_text(
 
         qa_errors = verifier.audit_section_output(text, ground_truth)
         critique = critique_and_score_section(
-            sec, text, shared_context, deliverable_type, q_deliverable, qa_errors
+            sec, text, shared_context, deliverable_type, q_deliverable, qa_errors, verified_block=verified_block
         )
         critique["iterations"] = attempt + 1
         critique["deliverable_type"] = deliverable_type
@@ -1768,7 +1781,9 @@ def improve_section_with_critic(pid: int, sid: int, max_rounds: int = 3) -> dict
 
     # Step 1: Grade the current draft first
     qa_errors = verifier.audit_section_output(current_text, ground_truth)
-    critique = critique_and_score_section(sec, current_text, shared_context, deliverable_type, q_deliv, qa_errors)
+    critique = critique_and_score_section(
+        sec, current_text, shared_context, deliverable_type, q_deliv, qa_errors, verified_block=verified_block
+    )
     critique["iterations"] = 0
     critique["deliverable_type"] = deliverable_type
 
@@ -1808,7 +1823,9 @@ def improve_section_with_critic(pid: int, sid: int, max_rounds: int = 3) -> dict
             raw = llm.complete(GEN_SYS, prompt).strip()
             candidate = verifier.proofread_text(raw)
             cand_qa = verifier.audit_section_output(candidate, ground_truth)
-            cand_crit = critique_and_score_section(sec, candidate, shared_context, deliverable_type, q_deliv, cand_qa)
+            cand_crit = critique_and_score_section(
+                sec, candidate, shared_context, deliverable_type, q_deliv, cand_qa, verified_block=verified_block
+            )
             cand_crit["iterations"] = attempt + 1
             cand_crit["deliverable_type"] = deliverable_type
 
