@@ -109,7 +109,7 @@ def _sync_create_and_analyze(
     }
 
     ts = db.now()
-    title = Path(filename).stem if filename else "Untitled assignment"
+    title = Path(filename).stem.replace("_", " ").strip() if filename else "Untitled assignment"
     pid = db.run(
         "INSERT INTO assignment_projects(title, subject, doc_settings_json, created_at, updated_at) VALUES(?,?,?,?,?)",
         (title, "", json.dumps(doc_settings), ts, ts),

@@ -110,8 +110,11 @@ def proofread_text(text: str) -> str:
     s = text.replace("\r\n", "\n")
     # Fix stray newline between heading number and dot (e.g. "### 1\n. Project")
     s = re.sub(r"^(#{2,3}\s+\d+)\s*\n\s*(\.\s+)", r"\1\2", s, flags=re.M)
+    # Defensively ensure opening/closing triple-backtick fences ALWAYS sit on their own lines
+    s = re.sub(r"([^\n`])(```[a-zA-Z0-9_-]*)", r"\1\n\2", s)
+    s = re.sub(r"(^```[a-zA-Z0-9_-]*)[ \t]*\n", r"\1\n", s, flags=re.M)
 
-    # Split out fenced code blocks so Kotlin/XML/Python/Java code is NEVER altered!
+    # Split out fenced code blocks so SQL/Kotlin/XML/Python/Java code is NEVER altered!
     fence_parts = re.split(r"(```[^\n]*\n[\s\S]*?```)", s)
     processed_parts: list[str] = []
 
@@ -124,10 +127,16 @@ def proofread_text(text: str) -> str:
 
     for idx, part in enumerate(fence_parts):
         if idx % 2 == 1:
-            # Inside fenced code block — keep code syntactically untouched!
-            processed_parts.append(part)
+            # Inside fenced code block — fix only obvious LLM mid-identifier newline splits (e.g. Restaurant_\nID)
+            fixed_code = re.sub(r"([A-Za-z0-9]+_)\n([A-Za-z0-9]+)", r"\1\2", part)
+            # Ensure blank-line separation around code block so it never glues onto headings or tables
+            if processed_parts and processed_parts[-1] and not processed_parts[-1].endswith("\n"):
+                processed_parts[-1] += "\n"
+            processed_parts.append(fixed_code + "\n")
             continue
 
+        lead_nl = "\n" if part.startswith("\n") else ""
+        trail_nl = "\n" if part.endswith("\n") else ""
         chunk = re.sub(r"\$\$(.+?)\$\$", _clean_math, part, flags=re.S)
         chunk = re.sub(
             r"(?<!\\)\$(?!\d+(?:\.\d+)?\b\s*(?:to|and|or|,|\.|million|billion|k\b))([^$\n]+?)\$",
@@ -204,7 +213,7 @@ def proofread_text(text: str) -> str:
                     ln = re.sub(r"\s+([,.;:!?])", r"\1", ln)
             out_lines.append(ln)
 
-        processed_parts.append("\n".join(out_lines))
+        processed_parts.append(lead_nl + "\n".join(out_lines) + trail_nl)
 
     res = "".join(processed_parts)
     res = re.sub(r"\n{3,}", "\n\n", res)

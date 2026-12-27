@@ -302,10 +302,11 @@ def test_admissibility_only_graph_and_code_block_preservation(tmp_path):
     prose_text = "\n".join(p.text for p in doc.paragraphs)
     assert "LoginActivity.kt" in prose_text
     assert "`LoginActivity.kt`" not in prose_text
-    # Code blocks rendered inside shaded Consolas tables
-    code_tables = [t for t in doc.tables if "x: Int ->" in t.cell(0, 0).text]
+    # Code blocks rendered inside shaded Consolas tables (row 0 = language badge, row 1 = code)
+    code_tables = [t for t in doc.tables if any("x: Int ->" in r.cells[0].text for r in t.rows)]
     assert len(code_tables) == 1
-    assert code_tables[0].cell(0, 0).paragraphs[0].runs[0].font.name == "Consolas"
+    code_row = code_tables[0].rows[-1]
+    assert code_row.cells[0].paragraphs[0].runs[0].font.name == "Consolas"
 
 
 def test_sql_schema_audit_and_deliverable_classification():
@@ -428,5 +429,79 @@ def test_ai_critic_rating_and_self_improvement_loop(monkeypatch):
     assert critique["iterations"] == 2
     assert "```sql" in text
     assert "Restaurant_ID" in text
+
+
+def test_formatting_regression_code_fences_dates_1col_tables_headings_and_toc(tmp_path):
+    """Regression suite for real-world DOCX/PDF formatting flaws found in DBMS exports."""
+    md = (
+        "## (a) Update Price\n"
+        "```sql\n"
+        "UPDATE MENU_ITEM\n"
+        "SET Price = Price * 1.10\n"
+        "WHERE Restaurant_\n"
+        "ID = 1;\n"
+        "```\n\n"
+        "| Datasheet Result / Action Status |\n"
+        "| --- |\n"
+        "| Column Phone added successfully |\n\n"
+        "## (b) Set Opened_On\n"
+        "```sql\n"
+        "UPDATE RESTAURANT SET Opened_On = #2020-05-15# WHERE Restaurant_ID = 1;\n"
+        "```\n\n"
+        "| Restaurant_ID | Opened_On |\n"
+        "| --- | --- |\n"
+        "| 1 | 2020-05-15 |\n\n"
+        "- Parent Bullet:\n"
+        "  - Nested Sub-Bullet\n"
+    )
+    # 1. proofread_text MUST preserve newlines around fenced blocks and repair Restaurant_\nID
+    proofed = verifier.proofread_text(md)
+    assert "(a) Update Price```sql" not in proofed
+    assert "(b) Set Opened_On```sql" not in proofed
+    assert "WHERE Restaurant_ID = 1;" in proofed
+
+    out = tmp_path / "fmt_reg.docx"
+    export.build_docx(
+        {"title": "Assignment_2", "subject": "Database Management Systems"},
+        [{"question_number": "1", "heading": "Question 1: UPDATE", "edited_text": md, "generated_text": ""}],
+        {"template": "hec_standard", "institution": "UCP", "cover_page": True, "toc": True},
+        out,
+    )
+    doc = docx.Document(str(out))
+    para_texts = [p.text for p in doc.paragraphs]
+
+    # 2. Cover title cleans underscores (Assignment_2 -> Assignment 2)
+    assert "Assignment 2" in para_texts
+    assert "Assignment_2" not in para_texts
+
+    # 3. ZERO headings glued with ```sql and ZERO raw pipe tables in paragraphs
+    assert not any("```" in t for t in para_texts)
+    assert not any("| Datasheet Result" in t for t in para_texts)
+
+    # 4. Headings strip Word theme-font overrides so Word renders genuine Times New Roman (never Calibri)
+    for lvl in ("Heading 1", "Heading 2", "Heading 3"):
+        r_fonts = doc.styles[lvl]._element.rPr.find(qn("w:rFonts"))
+        assert r_fonts is not None
+        assert r_fonts.get(qn("w:ascii")) == "Times New Roman"
+        assert r_fonts.get(qn("w:asciiTheme")) is None
+        assert r_fonts.get(qn("w:hAnsiTheme")) is None
+
+    # 5. 1-column table parsed as a real DOCX table (NOT raw paragraph)
+    one_col_tables = [t for t in doc.tables if len(t.columns) == 1 and "Datasheet Result" in t.cell(0, 0).text]
+    assert len(one_col_tables) == 1
+
+    # 6. ISO date 2020-05-15 NOT broken into "2020 - 05-15"
+    date_tables = [t for t in doc.tables if len(t.columns) == 2 and "Opened_On" in t.cell(0, 1).text]
+    assert len(date_tables) == 1
+    date_val = date_tables[0].cell(1, 1).text.replace("\u2011", "-")
+    assert date_val == "2020-05-15"
+
+    # 7. Nested sub-bullet uses List Bullet 2
+    assert any(p.style.name == "List Bullet 2" and "Nested Sub-Bullet" in p.text for p in doc.paragraphs)
+
+    # 8. TOC contains live PAGEREF field referencing _toc_sec_1 bookmark
+    toc_xml = doc.tables[1]._tbl.xml  # table 0 is cover metadata, table 1 is TOC
+    assert "PAGEREF _toc_sec_1" in toc_xml
+
 
 

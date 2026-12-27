@@ -63,29 +63,103 @@ DEFAULTS: dict[str, Any] = {
 
 
 def _set_font_all_scripts(style_or_run: Any, font_name: str) -> None:
+    """Force explicit font across all scripts and strip Word theme-font overrides (prevents Calibri fallback on headings!)."""
     style_or_run.font.name = font_name
     r_pr = style_or_run._element.get_or_add_rPr()
     r_fonts = r_pr.find(qn("w:rFonts"))
     if r_fonts is None:
         r_fonts = OxmlElement("w:rFonts")
         r_pr.insert(0, r_fonts)
+    for theme_attr in ("w:asciiTheme", "w:hAnsiTheme", "w:csTheme", "w:cstheme", "w:eastAsiaTheme"):
+        if qn(theme_attr) in r_fonts.attrib:
+            del r_fonts.attrib[qn(theme_attr)]
     for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
         r_fonts.set(qn(attr), font_name)
 
 
-def _add_field(run: Any, instr: str, font_name: str = "Times New Roman", color_rgb: RGBColor | None = None) -> None:
+def _enable_update_fields_on_open(doc: Any) -> None:
+    """Ask Microsoft Word to refresh PAGEREF / PAGE fields automatically whenever opened."""
+    settings = doc.settings.element
+    if settings.find(qn("w:updateFields")) is None:
+        uf = OxmlElement("w:updateFields")
+        uf.set(qn("w:val"), "true")
+        settings.append(uf)
+
+
+def _add_bookmark(paragraph: Any, bmk_id: int, name: str) -> None:
+    start = OxmlElement("w:bookmarkStart")
+    start.set(qn("w:id"), str(bmk_id))
+    start.set(qn("w:name"), name)
+    end = OxmlElement("w:bookmarkEnd")
+    end.set(qn("w:id"), str(bmk_id))
+    paragraph._p.insert(0, start)
+    paragraph._p.append(end)
+
+
+def _add_field(
+    run: Any,
+    instr: str,
+    font_name: str = "Times New Roman",
+    color_rgb: RGBColor | None = None,
+    font_size: float | None = None,
+    cached_text: str | None = None,
+) -> None:
     _set_font_all_scripts(run, font_name)
     if color_rgb:
         run.font.color.rgb = color_rgb
-    for field_type, text in (("begin", None), (None, instr), ("end", None)):
-        if field_type:
-            el = OxmlElement("w:fldChar")
-            el.set(qn("w:fldCharType"), field_type)
-        else:
-            el = OxmlElement("w:instrText")
-            el.set(qn("xml:space"), "preserve")
-            el.text = text
-        run._r.append(el)
+    if font_size:
+        run.font.size = Pt(font_size)
+
+    fld_begin = OxmlElement("w:fldChar")
+    fld_begin.set(qn("w:fldCharType"), "begin")
+    run._r.append(fld_begin)
+
+    instr_el = OxmlElement("w:instrText")
+    instr_el.set(qn("xml:space"), "preserve")
+    instr_el.text = f" {instr} "
+    run._r.append(instr_el)
+
+    if cached_text is not None:
+        fld_sep = OxmlElement("w:fldChar")
+        fld_sep.set(qn("w:fldCharType"), "separate")
+        run._r.append(fld_sep)
+        t_el = OxmlElement("w:t")
+        t_el.text = str(cached_text)
+        run._r.append(t_el)
+
+    fld_end = OxmlElement("w:fldChar")
+    fld_end.set(qn("w:fldCharType"), "end")
+    run._r.append(fld_end)
+
+
+def _set_cell_borders(cell: Any, **sides: tuple[str, str, str]) -> None:
+    """Set individual cell borders: e.g. bottom=('single', '8', '000000'), left=('single', '18', '334155')."""
+    tc_pr = cell._tc.get_or_add_tcPr()
+    tc_bdr = tc_pr.find(qn("w:tcBorders"))
+    if tc_bdr is None:
+        tc_bdr = OxmlElement("w:tcBorders")
+        tc_pr.append(tc_bdr)
+    for side, (val, sz, color) in sides.items():
+        old = tc_bdr.find(qn(f"w:{side}"))
+        if old is not None:
+            tc_bdr.remove(old)
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"), val)
+        if val != "none":
+            el.set(qn("w:sz"), sz)
+            el.set(qn("w:space"), "0")
+            el.set(qn("w:color"), color)
+        tc_bdr.append(el)
+
+
+def _add_compact_spacer(doc: Any, pts: float = 5.0) -> None:
+    """Add a tight vertical gap after tables/code blocks without creating giant 1.5-spaced blank lines."""
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(0)
+    p.paragraph_format.space_after = Pt(pts)
+    p.paragraph_format.line_spacing = 1.0
+    r = p.add_run("")
+    r.font.size = Pt(2)
 
 
 def _add_bottom_border(paragraph: Any, color_hex: str = "000000", size: str = "6") -> None:
@@ -201,10 +275,22 @@ def _compute_col_widths_twips(rows: list[list[str]], usable_twips: int) -> list[
 
 
 def _protect_short_expressions(text: str) -> str:
-    """Use non-breaking spaces inside short math/arrow expressions so Word doesn't slice them mid-expression."""
+    """Bind math operators with non-breaking spaces without mangling ISO dates (2020-05-15) or hyphenated codes (CS-301)."""
     s = text
-    s = re.sub(r"(\b[A-Za-z0-9*()]+)\s*([→↔⇒≤≥≠=+\-×])\s*([A-Za-z0-9*()]+)", "\\1\u00A0\\2\u00A0\\3", s)
+    # Keep ISO dates like 2020-05-15 on one line using non-breaking hyphens (NO added spaces!)
+    s = re.sub(r"\b(\d{4})-(\d{2})-(\d{2})\b", "\\1\u2011\\2\u2011\\3", s)
+    # Bind math/logic operators (arrows, inequalities, =, +, ×, −) cleanly
+    s = re.sub(r"(\b[A-Za-z0-9*()]+)\s*([→↔⇒≤≥≠=+×−])\s*([A-Za-z0-9*()]+)", "\\1\u00A0\\2\u00A0\\3", s)
+    # Only bind ASCII minus when ALREADY surrounded by spaces (so hyphens inside words/IDs stay untouched)
+    s = re.sub(r"(\b[A-Za-z0-9*()]+)\s+-\s+([A-Za-z0-9*()]+)", "\\1\u00A0-\u00A0\\2", s)
     return s
+
+
+def _clean_display_title(raw: str) -> str:
+    t = (raw or "").strip()
+    if t and " " not in t and "_" in t:
+        t = re.sub(r"_+", " ", t).strip()
+    return t or "Assignment"
 
 
 def _resolve_asset(filename: str) -> Path | None:
@@ -219,15 +305,17 @@ IMG_RE = re.compile(r"^!\[([^\]]*)\]\((?:asset://|/api/assets/)?([^)\s]+)\)\s*$"
 INLINE_TOKEN_RE = re.compile(
     r"(`[^`\n]+`|\*\*(?!\s)(?:(?!\*\*).)+?(?<!\s)\*\*|(?<!\w)\*(?!\s)[^*\n]+?(?<!\s)\*(?!\w))"
 )
+SEP_ROW_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$|^\s*\|\s*:?-{2,}:?\s*\|\s*$")
 
 
-def _is_table_line(ln: str) -> bool:
-    """Strict table-row detector preventing narrative prose from leaking into tables."""
+def _is_table_line(ln: str, allow_single_col: bool = False) -> bool:
+    """Strict table-row detector supporting both multi-column and true 1-column pipe tables without prose leakage."""
     s = ln.strip()
     if "|" not in s:
         return False
-    # Must have at least 2 columns separated by pipes
     cells = [c.strip() for c in s.strip("|").split("|")]
+    if len(cells) == 1:
+        return bool(allow_single_col and s.startswith("|") and s.endswith("|") and cells[0])
     if len(cells) < 2:
         return False
     # Reject lines that are clearly narrative sentences with a stray pipe
@@ -236,9 +324,19 @@ def _is_table_line(ln: str) -> bool:
     return True
 
 
+def _starts_table(lines: list[str], idx: int) -> bool:
+    if idx + 1 >= len(lines):
+        return False
+    ln0, ln1 = lines[idx], lines[idx + 1]
+    if SEP_ROW_RE.match(ln1) and _is_table_line(ln0, allow_single_col=True):
+        return True
+    return _is_table_line(ln0, allow_single_col=False) and _is_table_line(ln1, allow_single_col=False)
+
+
 def parse_blocks(text: str):
-    """Parse proofread academic markup into blocks (headings, fenced code, lists, strict tables, images, paragraphs)."""
-    lines = verifier.proofread_text(text or "").splitlines()
+    """Parse proofread academic markup into blocks (headings, fenced code, nested lists, strict tables, images, paragraphs)."""
+    cleaned = verifier.proofread_text(text or "")
+    lines = cleaned.splitlines()
     i = 0
     while i < len(lines):
         ln = lines[i].rstrip()
@@ -253,7 +351,7 @@ def parse_blocks(text: str):
                 i += 1
             if i < len(lines) and lines[i].strip().startswith("```"):
                 i += 1
-            yield "code", {"lang": lang, "code": "\n".join(code_lines)}
+            yield "code", {"lang": lang, "code": "\n".join(code_lines).strip("\n")}
         elif IMG_RE.match(ln.strip()):
             m = IMG_RE.match(ln.strip())
             yield "img", {"caption": (m.group(1) or "").strip(), "filename": m.group(2).strip()}
@@ -264,15 +362,19 @@ def parse_blocks(text: str):
         elif ln.startswith("## "):
             yield "h2", ln[3:].strip()
             i += 1
+        elif re.match(r"^[ \t]{2,}[-*•]\s+", ln):
+            yield "ul2", re.sub(r"^\s*[-*•]\s+", "", ln).strip()
+            i += 1
         elif re.match(r"^\s*[-*•]\s+", ln):
             yield "ul", re.sub(r"^\s*[-*•]\s+", "", ln).strip()
             i += 1
         elif re.match(r"^\s*\d+[\.\)]\s+", ln):
             yield "ol", re.sub(r"^\s*\d+[\.\)]\s+", "", ln).strip()
             i += 1
-        elif _is_table_line(ln) and (i + 1 < len(lines) and _is_table_line(lines[i + 1])):
+        elif _starts_table(lines, i):
+            single_col_ok = bool(i + 1 < len(lines) and SEP_ROW_RE.match(lines[i + 1]))
             rows = []
-            while i < len(lines) and _is_table_line(lines[i]):
+            while i < len(lines) and _is_table_line(lines[i], allow_single_col=single_col_ok):
                 cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
                 if not all(re.fullmatch(r":?-{2,}:?", c or "") for c in cells):
                     rows.append(cells)
@@ -291,7 +393,7 @@ def parse_blocks(text: str):
                 and not re.fullmatch(r"\s*(?:-{3,}|\*{3,}|_{3,})\s*", lines[i])
                 and not IMG_RE.match(lines[i].strip())
                 and not re.match(r"^(#{2,3}\s|\s*[-*•]\s|\s*\d+[\.\)]\s)", lines[i])
-                and not (_is_table_line(lines[i]) and (i + 1 < len(lines) and _is_table_line(lines[i + 1])))
+                and not _starts_table(lines, i)
             ):
                 para.append(lines[i].strip())
                 i += 1
@@ -391,6 +493,7 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
     accent_rgb = black_rgb if (is_hec or c.get("text_color", "black") == "black") else RGBColor(0x1E, 0x3A, 0x8A)
 
     doc = Document()
+    _enable_update_fields_on_open(doc)
 
     for sec in doc.sections:
         sec.top_margin = sec.bottom_margin = sec.left_margin = sec.right_margin = Cm(margin)
@@ -407,8 +510,21 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
     normal.font.color.rgb = body_rgb
     normal.paragraph_format.line_spacing = line_spacing
     normal.paragraph_format.space_after = Pt(6)
+    normal.paragraph_format.widow_control = True
     if justify_body:
         normal.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+    for lst_style_name in ("List Bullet", "List Bullet 2", "List Number"):
+        try:
+            ls = doc.styles[lst_style_name]
+            _set_font_all_scripts(ls, font_name)
+            ls.font.size = Pt(font_size)
+            ls.font.color.rgb = body_rgb
+            ls.paragraph_format.line_spacing = line_spacing
+            ls.paragraph_format.space_after = Pt(3)
+            ls.paragraph_format.widow_control = True
+        except KeyError:
+            pass
 
     h_sizes = (
         (("Heading 1", 14.0), ("Heading 2", 13.0), ("Heading 3", 12.0))
@@ -423,11 +539,11 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
         h.font.italic = bool(is_hec and level == "Heading 3")
         h.font.color.rgb = accent_rgb if heading_style == "modern" else body_rgb
         h.paragraph_format.space_before = Pt(14 if level == "Heading 1" else 10)
-        h.paragraph_format.space_after = Pt(6)
+        h.paragraph_format.space_after = Pt(5)
         h.paragraph_format.line_spacing = line_spacing
         h.paragraph_format.keep_with_next = True
 
-    title = c["title"] or project.get("title") or "Assignment"
+    title = _clean_display_title(c["title"] or project.get("title") or "Assignment")
     course_display = " — ".join(
         part for part in [c.get("course_code", "").strip(), (c.get("course") or project.get("subject") or "").strip()] if part
     )
@@ -624,7 +740,7 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
         fr_pre.font.color.rgb = body_rgb
         _add_field(footer_p.add_run(), "PAGE", font_name, body_rgb)
 
-    # ---------- Populated Publication-Grade Table of Contents (NO raw field placeholders!) ----------
+    # ---------- Populated Publication-Grade Table of Contents (Live PAGEREF Bookmarks + Cached Fallback!) ----------
     refs_clean = (c.get("references") or "").strip()
     if c["toc"]:
         h_toc = doc.add_heading("Table of Contents", level=1)
@@ -646,23 +762,28 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
             cell_pad_h=60,
             repeat_header=False,
         )
-        # Subtle bottom border under TOC header row
+        # Continuous solid bottom border across BOTH header cells (no white gap in the middle!)
         for ci, h_lbl in enumerate(("Section", "Page")):
             cell = toc_tbl.cell(0, ci)
+            _set_cell_borders(cell, bottom=("single", "8", "000000"))
             p = cell.paragraphs[0]
             p.alignment = WD_ALIGN_PARAGRAPH.RIGHT if ci == 1 else WD_ALIGN_PARAGRAPH.LEFT
             p.paragraph_format.space_after = Pt(4)
-            _add_bottom_border(p, "000000", "6")
             r = p.add_run(h_lbl)
             _set_font_all_scripts(r, font_name)
             r.bold = True
             r.font.size = Pt(12)
             r.font.color.rgb = body_rgb
         for r_idx, (sec_title, pg_num) in enumerate(entries, start=1):
+            is_ref_entry = bool(refs_clean and r_idx == len(entries))
+            bmk_name = "_toc_refs" if is_ref_entry else f"_toc_sec_{r_idx}"
             c_left, c_right = toc_tbl.cell(r_idx, 0), toc_tbl.cell(r_idx, 1)
+            _set_cell_borders(c_left, bottom=("dotted", "4", "D1D5DB"))
+            _set_cell_borders(c_right, bottom=("dotted", "4", "D1D5DB"))
             pl = c_left.paragraphs[0]
             pl.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            pl.paragraph_format.space_after = Pt(3)
+            pl.paragraph_format.space_before = Pt(2)
+            pl.paragraph_format.space_after = Pt(2)
             pl.paragraph_format.line_spacing = 1.25
             rl = pl.add_run(sec_title)
             _set_font_all_scripts(rl, font_name)
@@ -671,12 +792,18 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
 
             pr = c_right.paragraphs[0]
             pr.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            pr.paragraph_format.space_after = Pt(3)
+            pr.paragraph_format.space_before = Pt(2)
+            pr.paragraph_format.space_after = Pt(2)
             pr.paragraph_format.line_spacing = 1.25
-            rr = pr.add_run(str(pg_num))
-            _set_font_all_scripts(rr, font_name)
-            rr.font.size = Pt(12)
-            rr.font.color.rgb = body_rgb
+            # Live PAGEREF field updates automatically to exact real page in Word/LibreOffice PDF, with clean cached fallback!
+            _add_field(
+                pr.add_run(),
+                f"PAGEREF {bmk_name} \\h",
+                font_name=font_name,
+                color_rgb=body_rgb,
+                font_size=12.0,
+                cached_text=str(pg_num),
+            )
         doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
 
     # ---------- Sections ----------
@@ -703,10 +830,11 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
 
         h_par = doc.add_heading(heading_text, level=1)
         h_par.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        _add_bookmark(h_par, idx, f"_toc_sec_{idx}")
         if heading_style == "modern" and not is_hec:
             _add_bottom_border(h_par, "E5E7EB", "4")
 
-        for kind, payload in blocks:
+        for b_idx, (kind, payload) in enumerate(blocks):
             if kind == "h2":
                 h2 = doc.add_heading(payload, level=2)
                 h2.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -714,18 +842,38 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
                 h3 = doc.add_heading(payload, level=3)
                 h3.alignment = WD_ALIGN_PARAGRAPH.LEFT
             elif kind == "code":
-                code_tbl = doc.add_table(rows=1, cols=1)
+                lang_lbl = (payload.get("lang") or "").strip().upper()
+                has_lang = bool(lang_lbl)
+                code_tbl = doc.add_table(rows=2 if has_lang else 1, cols=1)
                 code_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                _set_table_borders(code_tbl, "CBD5E1")
-                _configure_table_layout(code_tbl, [usable_twips], cell_pad_v=110, cell_pad_h=150, repeat_header=False)
-                cell = code_tbl.cell(0, 0)
+                _set_table_borders(code_tbl, "D1D5DB")
+                _configure_table_layout(code_tbl, [usable_twips], cell_pad_v=90, cell_pad_h=150, repeat_header=False)
+                if has_lang:
+                    hcell = code_tbl.cell(0, 0)
+                    _shade_cell(hcell, "EDEDED")
+                    _set_cell_borders(hcell, left=("single", "18", "334155"), bottom=("single", "4", "D1D5DB"))
+                    ph = hcell.paragraphs[0]
+                    ph.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                    ph.paragraph_format.space_before = Pt(0)
+                    ph.paragraph_format.space_after = Pt(0)
+                    ph.paragraph_format.line_spacing = 1.0
+                    ph.paragraph_format.keep_with_next = True
+                    rh = ph.add_run(lang_lbl)
+                    _set_font_all_scripts(rh, "Consolas")
+                    rh.bold = True
+                    rh.font.size = Pt(8.0)
+                    rh.font.color.rgb = RGBColor(0x33, 0x41, 0x55)
+                cell = code_tbl.cell(1 if has_lang else 0, 0)
                 _shade_cell(cell, "F8F8F8")
+                _set_cell_borders(cell, left=("single", "18", "334155"))
                 p_code = cell.paragraphs[0]
                 p_code.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 p_code.paragraph_format.space_before = Pt(0)
                 p_code.paragraph_format.space_after = Pt(0)
                 p_code.paragraph_format.line_spacing = 1.15
                 code_lines = (payload.get("code") or "").splitlines()
+                if len(code_lines) <= 18:
+                    p_code.paragraph_format.keep_together = True
                 for li, cln in enumerate(code_lines):
                     r_c = p_code.add_run(cln)
                     _set_font_all_scripts(r_c, "Consolas")
@@ -733,9 +881,11 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
                     r_c.font.color.rgb = body_rgb
                     if li < len(code_lines) - 1:
                         r_c.add_break()
-                p_sp = doc.add_paragraph()
-                p_sp.paragraph_format.space_before = Pt(0)
-                p_sp.paragraph_format.space_after = Pt(6)
+                _add_compact_spacer(doc, 4.0)
+            elif kind == "ul2":
+                p = doc.add_paragraph(style="List Bullet 2")
+                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY if justify_body else WD_ALIGN_PARAGRAPH.LEFT
+                _add_inline_runs(p, payload, font_name, font_size, body_rgb)
             elif kind == "ul":
                 p = doc.add_paragraph(style="List Bullet")
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY if justify_body else WD_ALIGN_PARAGRAPH.LEFT
@@ -772,8 +922,9 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
                 tbl = doc.add_table(rows=len(norm_rows), cols=cols)
                 tbl.alignment = WD_TABLE_ALIGNMENT.CENTER if center_tables else WD_TABLE_ALIGNMENT.LEFT
                 _set_table_borders(tbl, "000000")
-                _configure_table_layout(tbl, col_widths, cell_pad_v=100, cell_pad_h=120, repeat_header=True)
+                _configure_table_layout(tbl, col_widths, cell_pad_v=90, cell_pad_h=120, repeat_header=True)
                 cell_font_sz = min(font_size, 11.0 if cols >= 5 else 11.5)
+                keep_whole_table = len(norm_rows) <= 6
                 for r_idx, row in enumerate(norm_rows):
                     for c_idx in range(cols):
                         val = _protect_short_expressions(row[c_idx])
@@ -784,6 +935,8 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
                         p_cell.paragraph_format.space_before = Pt(2)
                         p_cell.paragraph_format.space_after = Pt(2)
                         p_cell.paragraph_format.line_spacing = 1.15
+                        if keep_whole_table and r_idx < len(norm_rows) - 1:
+                            p_cell.paragraph_format.keep_with_next = True
                         _add_inline_runs(
                             p_cell,
                             val,
@@ -794,17 +947,28 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
                         )
                         if r_idx == 0:
                             _shade_cell(cell, "F2F2F2" if is_hec else "EEF2FF")
-                p_sp = doc.add_paragraph()
-                p_sp.paragraph_format.space_before = Pt(0)
-                p_sp.paragraph_format.space_after = Pt(6)
+                _add_compact_spacer(doc, 5.0)
             else:
                 p = doc.add_paragraph()
                 p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY if justify_body else WD_ALIGN_PARAGRAPH.LEFT
+                # Keep short bold lead-in labels attached to the table/list/code block directly below them
+                is_lead_in = (
+                    len(payload) < 95
+                    and (payload.startswith("**") and (payload.endswith("**") or payload.endswith(":**") or payload.endswith("**:")))
+                    and b_idx + 1 < len(blocks)
+                    and blocks[b_idx + 1][0] in ("table", "code", "ul", "ol")
+                )
+                if is_lead_in:
+                    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                    p.paragraph_format.space_before = Pt(6)
+                    p.paragraph_format.space_after = Pt(3)
+                    p.paragraph_format.keep_with_next = True
                 _add_inline_runs(p, payload, font_name, font_size, body_rgb)
 
     # ---------- References ----------
     if refs_clean:
-        doc.add_heading("References", level=1)
+        h_ref = doc.add_heading("References", level=1)
+        _add_bookmark(h_ref, len(sections) + 1, "_toc_refs")
         for ln in refs_clean.splitlines():
             if ln.strip():
                 p_ref = doc.add_paragraph()
@@ -937,8 +1101,25 @@ def convert_to_pdf(
     center_style = ParagraphStyle("HECCenter", parent=body_style, alignment=TA_CENTER, fontName="Times-Roman")
     title_style = ParagraphStyle("HECTitle", parent=h1_style, fontSize=18, alignment=TA_CENTER, spaceAfter=12)
 
+    def _rl_markup(raw_txt: str) -> str:
+        """Convert inline **bold**, *italic*, and `code` cleanly to ReportLab XML markup."""
+        parts = INLINE_TOKEN_RE.split(raw_txt or "")
+        out_p: list[str] = []
+        for tok in parts:
+            if not tok:
+                continue
+            if tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
+                out_p.append(f'<font name="Courier" size="10">{escape(tok[1:-1])}</font>')
+            elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
+                out_p.append(f"<b>{escape(tok[2:-2])}</b>")
+            elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
+                out_p.append(f"<i>{escape(tok[1:-1])}</i>")
+            else:
+                out_p.append(escape(tok))
+        return "".join(out_p)
+
     story: list[Any] = []
-    title = c.get("title") or project.get("title") or "Assignment"
+    title = _clean_display_title(c.get("title") or project.get("title") or "Assignment")
     logo_path = _resolve_asset(c.get("logo_filename", ""))
     usable_pt = A4[0] - 2 * float(c.get("margin_cm") or 2.54) * 28.35
 
@@ -982,6 +1163,8 @@ def convert_to_pdf(
             story.append(t)
         story.append(PageBreak())
 
+    sub_bullet_style = ParagraphStyle("HECSubBullet", parent=body_style, leftIndent=24)
+
     for sec in sections:
         heading = sec.get("heading") or f"Question {sec.get('question_number', '')}"
         story.append(Paragraph(escape(str(heading)), h1_style))
@@ -992,8 +1175,10 @@ def convert_to_pdf(
             elif kind == "code":
                 story.append(Preformatted(payload.get("code") or "", code_style))
                 story.append(Spacer(1, 6))
+            elif kind == "ul2":
+                story.append(Paragraph(f"&circ; {_rl_markup(str(payload))}", sub_bullet_style))
             elif kind in ("ul", "ol"):
-                story.append(Paragraph(f"&bull; {escape(str(payload))}", body_style))
+                story.append(Paragraph(f"&bull; {_rl_markup(str(payload))}", body_style))
             elif kind == "img":
                 ip = _resolve_asset(payload["filename"])
                 if ip:
@@ -1010,7 +1195,7 @@ def convert_to_pdf(
                 rl_rows = [
                     [
                         Paragraph(
-                            escape(re.sub(r"\*\*", "", cell)),
+                            _rl_markup(_protect_short_expressions(cell)),
                             cell_head_style if r_i == 0 else cell_style,
                         )
                         for cell in row
@@ -1030,7 +1215,7 @@ def convert_to_pdf(
                 story.append(tbl)
                 story.append(Spacer(1, 8))
             else:
-                story.append(Paragraph(escape(str(payload)), body_style))
+                story.append(Paragraph(_rl_markup(str(payload)), body_style))
             story.append(Spacer(1, 5))
 
     if (c.get("references") or "").strip():

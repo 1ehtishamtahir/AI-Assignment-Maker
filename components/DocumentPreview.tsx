@@ -33,11 +33,15 @@ function cleanDisplayMath(text: string): string {
     for (const [re, rep] of subs) out = out.replace(re, rep);
     return out.trim();
   };
-  // Split out fenced code blocks so Kotlin/XML/Python code is preserved verbatim!
-  const fenceParts = (text || "").replace(/\r\n/g, "\n").split(/(```[^\n]*\n[\s\S]*?```)/g);
+  // Defensively ensure triple-backtick fences always sit on their own lines before splitting
+  const normalized = (text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/([^\n`])(```[a-zA-Z0-9_-]*)/g, "$1\n$2");
+  // Split out fenced code blocks so SQL/Kotlin/XML/Python code is preserved verbatim!
+  const fenceParts = normalized.split(/(```[^\n]*\n[\s\S]*?```)/g);
   return fenceParts
     .map((part, idx) => {
-      if (idx % 2 === 1) return part;
+      if (idx % 2 === 1) return "\n" + part + "\n";
       let s = part.replace(/\$\$([\s\S]+?)\$\$/g, cleanInner);
       s = s.replace(/(?<!\\)\$(?!\d+(?:\.\d+)?\b\s*(?:to|and|or|,|\.|million|billion|k\b))([^$\n]+?)\$/g, cleanInner);
       for (const [re, rep] of subs) s = s.replace(re, rep);
@@ -117,7 +121,11 @@ export function parseMarkdownBlocks(text: string): Block[] {
         i += 1;
       }
       out.push({ kind: "ol", value: items });
-    } else if (ln.includes("|") && (ln.match(/\|/g) || []).length >= 2) {
+    } else if (
+      ln.includes("|") &&
+      ((ln.match(/\|/g) || []).length >= 2 ||
+        (i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*\|?\s*$/.test(lines[i + 1])))
+    ) {
       const rows: string[][] = [];
       while (i < lines.length && lines[i].includes("|")) {
         const cells = lines[i].trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
