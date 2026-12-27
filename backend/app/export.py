@@ -152,6 +152,31 @@ def _set_cell_borders(cell: Any, **sides: tuple[str, str, str]) -> None:
         tc_bdr.append(el)
 
 
+def _set_first_page_border(section: Any, color_hex: str = "000000", sz: str = "12", space: str = "24") -> None:
+    """Draw a crisp solid black frame around ONLY the Title Page (firstPage) — Pages 2+ remain clean and borderless."""
+    sect_pr = section._sectPr
+    old = sect_pr.find(qn("w:pgBorders"))
+    if old is not None:
+        sect_pr.remove(old)
+    pg_bdr = OxmlElement("w:pgBorders")
+    pg_bdr.set(qn("w:offsetFrom"), "page")
+    pg_bdr.set(qn("w:display"), "firstPage")
+    for side in ("top", "left", "bottom", "right"):
+        el = OxmlElement(f"w:{side}")
+        el.set(qn("w:val"), "single")
+        el.set(qn("w:sz"), sz)
+        el.set(qn("w:space"), space)
+        el.set(qn("w:color"), color_hex)
+        pg_bdr.append(el)
+    # Insert in valid OOXML order (right after w:pgMar if present)
+    pg_mar = sect_pr.find(qn("w:pgMar"))
+    if pg_mar is not None:
+        idx = list(sect_pr).index(pg_mar) + 1
+        sect_pr.insert(idx, pg_bdr)
+    else:
+        sect_pr.append(pg_bdr)
+
+
 def _add_compact_spacer(doc: Any, pts: float = 5.0) -> None:
     """Add a tight vertical gap after tables/code blocks without creating giant 1.5-spaced blank lines."""
     p = doc.add_paragraph()
@@ -582,95 +607,110 @@ def build_docx(project: dict[str, Any], sections: list[dict[str, Any]], cfg: dic
     ]
     cover_rows = [(k, str(v).strip()) for k, v in cover_rows if str(v or "").strip()]
 
-    # ---------- Cover Page ----------
+    # ---------- Cover Page (Classic Framed University Title Page matching Sample) ----------
     if c["cover_page"]:
-        if logo_path:
-            p_logo = doc.add_paragraph()
-            p_logo.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_logo.paragraph_format.space_before = Pt(12)
-            p_logo.paragraph_format.space_after = Pt(14)
-            p_logo.add_run().add_picture(str(logo_path), width=Inches(1.5))
-
         if template in ("hec_standard", "simple_university"):
+            # Crisp full-page black border ONLY on page 1 (cover page)
+            _set_first_page_border(doc.sections[0], color_hex="000000", sz="12", space="24")
+
+            # 1. University Name at TOP (Centered, ALL CAPS, Bold Times New Roman 20pt)
             if c.get("institution"):
                 p_inst = doc.add_paragraph()
                 p_inst.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_inst.paragraph_format.space_before = Pt(6 if logo_path else 32)
-                p_inst.paragraph_format.space_after = Pt(4)
+                p_inst.paragraph_format.space_before = Pt(34)
+                p_inst.paragraph_format.space_after = Pt(4 if c.get("department") else 18)
+                p_inst.paragraph_format.line_spacing = 1.15
                 r = p_inst.add_run(c["institution"].upper())
                 _set_font_all_scripts(r, font_name)
-                r.font.size = Pt(16)
+                r.font.size = Pt(20)
                 r.bold = True
                 r.font.color.rgb = body_rgb
 
             if c.get("department"):
                 p_dept = doc.add_paragraph()
                 p_dept.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_dept.paragraph_format.space_after = Pt(10)
+                p_dept.paragraph_format.space_before = Pt(0)
+                p_dept.paragraph_format.space_after = Pt(14)
+                p_dept.paragraph_format.line_spacing = 1.15
                 r = p_dept.add_run(c["department"])
                 _set_font_all_scripts(r, font_name)
-                r.font.size = Pt(13)
+                r.font.size = Pt(12.5)
                 r.font.color.rgb = body_rgb
 
-            p_rule = doc.add_paragraph()
-            p_rule.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_rule.paragraph_format.space_after = Pt(24)
-            _add_bottom_border(p_rule, "000000", "10")
+            # 2. Large Centered University Logo directly BELOW University Name
+            if logo_path:
+                p_logo = doc.add_paragraph()
+                p_logo.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p_logo.paragraph_format.space_before = Pt(10)
+                p_logo.paragraph_format.space_after = Pt(28)
+                p_logo.add_run().add_picture(str(logo_path), width=Inches(2.35))
 
+            # 3. Centered Bold + Underlined Assignment Title (18pt)
             p_title = doc.add_paragraph()
             p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_title.paragraph_format.space_before = Pt(16)
-            p_title.paragraph_format.space_after = Pt(8)
+            p_title.paragraph_format.space_before = Pt(10 if logo_path else 56)
+            p_title.paragraph_format.space_after = Pt(38)
+            p_title.paragraph_format.line_spacing = 1.2
             r_t = p_title.add_run(title)
             _set_font_all_scripts(r_t, font_name)
             r_t.font.size = Pt(18)
             r_t.bold = True
+            r_t.underline = True
             r_t.font.color.rgb = body_rgb
 
-            if course_display:
-                p_crs = doc.add_paragraph()
-                p_crs.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                p_crs.paragraph_format.space_after = Pt(32)
-                r_c = p_crs.add_run(course_display)
-                _set_font_all_scripts(r_c, font_name)
-                r_c.font.size = Pt(13)
-                r_c.font.color.rgb = body_rgb
+            # 4. Clean Indented Bold-Label + Underlined-Value Metadata Block
+            def _add_cover_line(label: str, value: str, suffix: str = "") -> None:
+                if not value.strip() and not suffix.strip():
+                    return
+                pm = doc.add_paragraph()
+                pm.alignment = WD_ALIGN_PARAGRAPH.LEFT
+                pm.paragraph_format.left_indent = Inches(0.6)
+                pm.paragraph_format.space_before = Pt(0)
+                pm.paragraph_format.space_after = Pt(12)
+                pm.paragraph_format.line_spacing = 1.35
 
-            if cover_rows:
-                tbl = doc.add_table(rows=len(cover_rows), cols=2)
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                _set_table_borders(tbl, "000000")
-                cw0 = int(min(3200, usable_twips * 0.36))
-                cw1 = int(min(5000, usable_twips * 0.56))
-                _configure_table_layout(tbl, [cw0, cw1], cell_pad_v=110, cell_pad_h=150, repeat_header=False)
-                for idx, (label, val) in enumerate(cover_rows):
-                    c0, c1 = tbl.cell(idx, 0), tbl.cell(idx, 1)
-                    c0.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-                    c1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-                    _shade_cell(c0, "F2F2F2")
-                    p0 = c0.paragraphs[0]
-                    p0.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                    p0.paragraph_format.space_before = Pt(2)
-                    p0.paragraph_format.space_after = Pt(2)
-                    p0.paragraph_format.line_spacing = 1.15
-                    r0 = p0.add_run(label)
-                    _set_font_all_scripts(r0, font_name)
-                    r0.bold = True
-                    r0.font.size = Pt(12)
-                    r0.font.color.rgb = body_rgb
+                rl = pm.add_run(f"{label}: ")
+                _set_font_all_scripts(rl, font_name)
+                rl.bold = True
+                rl.font.size = Pt(13.5)
+                rl.font.color.rgb = body_rgb
 
-                    p1 = c1.paragraphs[0]
-                    p1.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                    p1.paragraph_format.space_before = Pt(2)
-                    p1.paragraph_format.space_after = Pt(2)
-                    p1.paragraph_format.line_spacing = 1.15
-                    r1 = p1.add_run(val)
-                    _set_font_all_scripts(r1, font_name)
-                    r1.font.size = Pt(12)
-                    r1.font.color.rgb = body_rgb
+                if value.strip():
+                    rv = pm.add_run(value.strip())
+                    _set_font_all_scripts(rv, font_name)
+                    rv.underline = True
+                    rv.font.size = Pt(13.5)
+                    rv.font.color.rgb = body_rgb
+
+                if suffix.strip():
+                    rs = pm.add_run(f" {suffix.strip()}")
+                    _set_font_all_scripts(rs, font_name)
+                    rs.font.size = Pt(13.5)
+                    rs.font.color.rgb = body_rgb
+
+            subj_val = course_display or (c.get("course") or project.get("subject") or "")
+            _add_cover_line("Subject", subj_val)
+            _add_cover_line("Submitted To", c.get("instructor", ""))
+
+            s_name = (c.get("student_name") or "").strip()
+            s_id = (c.get("student_id") or "").strip()
+            if s_name or s_id:
+                _add_cover_line("Submitted By", s_name or s_id, f"({s_id})" if (s_name and s_id) else "")
+
+            sec_parts = [p for p in ((c.get("section") or "").strip(), (c.get("semester") or "").strip()) if p]
+            if sec_parts:
+                _add_cover_line("Section / Semester" if len(sec_parts) == 2 else ("Section" if c.get("section") else "Semester"), " · ".join(sec_parts))
+
+            _add_cover_line("Submission Date", c.get("date", ""))
 
             doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
         else:
+            if logo_path:
+                p_logo = doc.add_paragraph()
+                p_logo.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p_logo.paragraph_format.space_before = Pt(12)
+                p_logo.paragraph_format.space_after = Pt(14)
+                p_logo.add_run().add_picture(str(logo_path), width=Inches(1.5))
             if not logo_path:
                 for _ in range(2):
                     doc.add_paragraph()
@@ -1161,44 +1201,59 @@ def convert_to_pdf(
     logo_path = _resolve_asset(c.get("logo_filename", ""))
     usable_pt = A4[0] - 2 * float(c.get("margin_cm") or 2.54) * 28.35
 
+    cover_meta_style = ParagraphStyle(
+        "HECCoverMeta",
+        parent=body_style,
+        fontName="Times-Roman",
+        fontSize=13.5,
+        leading=20,
+        leftIndent=38,
+        spaceAfter=10,
+        alignment=TA_LEFT,
+    )
+    uni_style = ParagraphStyle(
+        "HECUni", parent=title_style, fontName="Times-Bold", fontSize=20, leading=24, spaceBefore=26, spaceAfter=6
+    )
+
     if c.get("cover_page", True):
-        if logo_path:
-            img = RLImage(str(logo_path), width=108, height=108, kind="proportional")
-            img.hAlign = "CENTER"
-            story.append(img)
-            story.append(Spacer(1, 14))
         if c.get("institution"):
-            story.append(Paragraph(f"<b>{escape(str(c['institution']).upper())}</b>", title_style))
+            story.append(Paragraph(f"<b>{escape(str(c['institution']).upper())}</b>", uni_style))
         if c.get("department"):
             story.append(Paragraph(escape(str(c["department"])), center_style))
-        story.append(Spacer(1, 20))
-        story.append(Paragraph(escape(str(title)), title_style))
-        story.append(Spacer(1, 18))
-        rows = [
-            [Paragraph(f"<b>{escape(k)}</b>", cell_head_style), Paragraph(escape(str(v)), cell_style)]
-            for k, v in (
-                ("Submitted By", c.get("student_name")),
-                ("Roll No.", c.get("student_id")),
-                ("Section", c.get("section")),
-                ("Course Code", c.get("course_code")),
-                ("Course", c.get("course")),
-                ("Submitted To", c.get("instructor")),
-                ("Date", c.get("date")),
-            )
-            if v
-        ]
-        if rows:
-            t = Table(rows, colWidths=[usable_pt * 0.35, usable_pt * 0.55], hAlign="CENTER")
-            t.setStyle(TableStyle([
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
-                ("BACKGROUND", (0, 0), (0, -1), colors.Color(0.95, 0.95, 0.95)),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]))
-            story.append(t)
+        story.append(Spacer(1, 14))
+        if logo_path:
+            img = RLImage(str(logo_path), width=168, height=168, kind="proportional")
+            img.hAlign = "CENTER"
+            story.append(img)
+            story.append(Spacer(1, 24))
+        else:
+            story.append(Spacer(1, 34))
+        story.append(Paragraph(f"<b><u>{escape(str(title))}</u></b>", title_style))
+        story.append(Spacer(1, 28))
+
+        subj_txt = " — ".join(
+            p for p in (str(c.get("course_code") or "").strip(), str(c.get("course") or project.get("subject") or "").strip()) if p
+        )
+        s_name = str(c.get("student_name") or "").strip()
+        s_id = str(c.get("student_id") or "").strip()
+        sec_parts = [p for p in (str(c.get("section") or "").strip(), str(c.get("semester") or "").strip()) if p]
+        meta_lines: list[str] = []
+        if subj_txt:
+            meta_lines.append(f"<b>Subject:</b> <u>{escape(subj_txt)}</u>")
+        if c.get("instructor"):
+            meta_lines.append(f"<b>Submitted To:</b> <u>{escape(str(c['instructor']).strip())}</u>")
+        if s_name or s_id:
+            if s_name and s_id:
+                meta_lines.append(f"<b>Submitted By:</b> <u>{escape(s_name)}</u> ({escape(s_id)})")
+            else:
+                meta_lines.append(f"<b>Submitted By:</b> <u>{escape(s_name or s_id)}</u>")
+        if sec_parts:
+            lbl = "Section / Semester" if len(sec_parts) == 2 else ("Section" if c.get("section") else "Semester")
+            meta_lines.append(f"<b>{lbl}:</b> <u>{escape(' · '.join(sec_parts))}</u>")
+        if c.get("date"):
+            meta_lines.append(f"<b>Submission Date:</b> <u>{escape(str(c['date']).strip())}</u>")
+        for ml in meta_lines:
+            story.append(Paragraph(ml, cover_meta_style))
         story.append(PageBreak())
 
     sub_bullet_style = ParagraphStyle("HECSubBullet", parent=body_style, leftIndent=24)
@@ -1263,5 +1318,14 @@ def convert_to_pdf(
                 story.append(Paragraph(escape(ln.strip()), body_style))
                 story.append(Spacer(1, 4))
 
-    SimpleDocTemplate(str(pdf_path), pagesize=A4).build(story)
+    def _draw_cover_border(canvas: Any, _doc: Any) -> None:
+        if c.get("cover_page", True):
+            canvas.saveState()
+            canvas.setStrokeColor(colors.black)
+            canvas.setLineWidth(1.4)
+            m = 26
+            canvas.rect(m, m, A4[0] - 2 * m, A4[1] - 2 * m)
+            canvas.restoreState()
+
+    SimpleDocTemplate(str(pdf_path), pagesize=A4).build(story, onFirstPage=_draw_cover_border)
     return "reportlab_fallback"

@@ -250,7 +250,7 @@ def test_auto_metadata_university_logo_and_hec_docx_formatting():
     assert body_paras[0].runs[0].font.name == "Times New Roman"
     assert str(body_paras[0].runs[0].font.color.rgb) == "000000"
 
-    assert len(out_doc.tables) >= 2
+    assert len(out_doc.tables) >= 1
     assert all(t.alignment == WD_TABLE_ALIGNMENT.CENTER for t in out_doc.tables)
     content_table = out_doc.tables[-1]
     assert content_table.cell(0, 0).paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER

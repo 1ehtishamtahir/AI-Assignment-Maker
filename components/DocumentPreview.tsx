@@ -409,43 +409,81 @@ export function DocumentPreview({
 
   return (
     <div className={`space-y-6 ${fontClass} ${pureBlack ? "text-black" : "text-ink"}`}>
-      {/* Cover Page */}
+      {/* Cover Page (Classic Framed University Title Page) */}
       {settings.cover_page !== false && (
-        <div className="rounded-lg border border-stone-200 bg-white p-8 sm:p-12 shadow-sm">
+        <div className="rounded-lg border border-stone-200 bg-white p-5 sm:p-7 shadow-sm">
           {template === "hec_standard" || template === "simple_university" ? (
-            <div className="flex flex-col items-center text-center py-4">
-              {logoUrl && (
-                <img
-                  src={logoUrl}
-                  alt="University logo"
-                  className="mb-4 h-24 w-auto max-w-[140px] object-contain"
-                />
-              )}
-              {settings.institution && (
-                <p className="text-base font-bold uppercase tracking-wide text-black">
-                  {settings.institution}
-                </p>
-              )}
-              {settings.department && (
-                <p className="mt-1 text-sm text-black">{settings.department}</p>
-              )}
-              <div className="my-4 h-[1.5px] w-44 bg-black" />
-              <h2 className="mt-2 max-w-lg text-xl font-bold text-black">{title}</h2>
-              {courseDisplay && <p className="mt-1.5 text-sm text-black">{courseDisplay}</p>}
-              {meta.length > 0 && (
-                <table className="mt-7 w-full max-w-md border-collapse text-left text-xs">
-                  <tbody>
-                    {meta.map(([label, val]) => (
-                      <tr key={label}>
-                        <th className="border border-black bg-stone-100 px-3 py-2 font-bold text-black w-40">
-                          {label}
-                        </th>
-                        <td className="border border-black px-3 py-2 text-black">{val}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+            <div className="border-[1.5px] border-black px-8 py-12 sm:px-14 sm:py-16">
+              <div className="flex flex-col items-center text-center">
+                {settings.institution && (
+                  <p className="text-xl sm:text-2xl font-bold uppercase tracking-wide text-black">
+                    {settings.institution}
+                  </p>
+                )}
+                {settings.department && (
+                  <p className="mt-1 text-sm text-black">{settings.department}</p>
+                )}
+                {logoUrl && (
+                  <img
+                    src={logoUrl}
+                    alt="University logo"
+                    className="my-7 h-40 w-auto max-w-[200px] object-contain"
+                  />
+                )}
+                <h2
+                  className={`${logoUrl ? "mt-2" : "mt-12"} max-w-lg text-xl font-bold underline underline-offset-4 text-black`}
+                >
+                  {title}
+                </h2>
+              </div>
+
+              <div className="mx-auto mt-10 max-w-md space-y-3 text-left text-sm sm:text-[15px] text-black">
+                {(courseDisplay || settings.course || project.subject) && (
+                  <p>
+                    <strong className="font-bold">Subject: </strong>
+                    <span className="underline underline-offset-2">
+                      {courseDisplay || settings.course || project.subject}
+                    </span>
+                  </p>
+                )}
+                {settings.instructor && (
+                  <p>
+                    <strong className="font-bold">Submitted To: </strong>
+                    <span className="underline underline-offset-2">{settings.instructor}</span>
+                  </p>
+                )}
+                {(settings.student_name || settings.student_id) && (
+                  <p>
+                    <strong className="font-bold">Submitted By: </strong>
+                    <span className="underline underline-offset-2">
+                      {settings.student_name || settings.student_id}
+                    </span>
+                    {settings.student_name && settings.student_id ? (
+                      <span> ({settings.student_id})</span>
+                    ) : null}
+                  </p>
+                )}
+                {(settings.section || settings.semester) && (
+                  <p>
+                    <strong className="font-bold">
+                      {settings.section && settings.semester
+                        ? "Section / Semester: "
+                        : settings.section
+                          ? "Section: "
+                          : "Semester: "}
+                    </strong>
+                    <span className="underline underline-offset-2">
+                      {[settings.section, settings.semester].filter(Boolean).join(" · ")}
+                    </span>
+                  </p>
+                )}
+                {settings.date && (
+                  <p>
+                    <strong className="font-bold">Submission Date: </strong>
+                    <span className="underline underline-offset-2">{settings.date}</span>
+                  </p>
+                )}
+              </div>
             </div>
           ) : (
             <div className={`py-6 ${template === "custom" ? "text-center" : "text-left"}`}>

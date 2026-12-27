@@ -225,8 +225,10 @@ def test_publication_grade_docx_toc_and_tables(tmp_path):
     assert "h(n) ≤ h*(n)" in all_text or "h(n)\u00A0≤\u00A0h*(n)" in all_text
     # 3. Heading keep_with_next enabled
     assert doc.styles["Heading 1"].paragraph_format.keep_with_next is True
-    # 4. TOC table populated with real section titles and numeric page numbers
-    toc_table = doc.tables[1]  # table 0 is cover metadata, table 1 is TOC
+    # 4. Cover page has firstPage black frame border + TOC table populated with real section titles
+    pg_bdr = doc.sections[0]._sectPr.find(qn("w:pgBorders"))
+    assert pg_bdr is not None and pg_bdr.get(qn("w:display")) == "firstPage"
+    toc_table = doc.tables[0]  # Cover uses clean framed lines; table 0 is TOC
     toc_text = "\n".join(c.text for r in toc_table.rows for c in r.cells)
     assert "Search Algorithms" in toc_text
     assert "Heuristic Admissibility" in toc_text
@@ -500,7 +502,7 @@ def test_formatting_regression_code_fences_dates_1col_tables_headings_and_toc(tm
     assert any(p.style.name == "List Bullet 2" and "Nested Sub-Bullet" in p.text for p in doc.paragraphs)
 
     # 8. TOC contains live PAGEREF field referencing _toc_sec_1 bookmark
-    toc_xml = doc.tables[1]._tbl.xml  # table 0 is cover metadata, table 1 is TOC
+    toc_xml = doc.tables[0]._tbl.xml  # Cover uses framed lines; table 0 is TOC
     assert "PAGEREF _toc_sec_1" in toc_xml
 
 

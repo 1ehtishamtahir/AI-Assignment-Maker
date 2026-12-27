@@ -231,6 +231,7 @@ def _sync_confirm_generate_export(
     if profile_id is not None:
         prof = db.get_profile(profile_id)
         if prof:
+            default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
             cfg.update({
                 "student_name": prof["student_name"],
                 "student_id": prof["student_id"],
@@ -238,7 +239,7 @@ def _sync_confirm_generate_export(
                 "department": prof["department"] or b.get("department") or cfg.get("department", ""),
                 "section": b.get("section") or prof["section"] or cfg.get("section", ""),
                 "semester": b.get("semester") or prof["semester"] or cfg.get("semester", ""),
-                "logo_filename": prof["logo_filename"] or cfg.get("logo_filename", ""),
+                "logo_filename": prof["logo_filename"] or cfg.get("logo_filename") or default_logo,
             })
 
     for src_k, dst_k in (
@@ -459,12 +460,18 @@ class AssignmentConfirmView(discord.ui.View):
         em.add_field(name="Course / Subject", value=self.brief.get("subject") or "Not detected", inline=True)
         em.add_field(name="Section", value=self.brief.get("section") or (prof["section"] if prof else "") or "Not detected", inline=True)
         em.add_field(name="Submitted To", value=self.brief.get("instructor") or "Not detected", inline=True)
+        default_logo = (db.get_public_settings().get("default_student_details") or {}).get("logo_filename", "")
+        has_logo = bool((prof and prof.get("logo_filename")) or self.doc_settings.get("logo_filename") or default_logo)
         em.add_field(
             name="Submitted By (Profile)",
             value=f"{prof['student_name']} ({prof['student_id']})" if prof else "No profile — click + New Profile",
             inline=True,
         )
-        em.add_field(name="Questions Detected", value=f"{len(self.brief.get('questions') or [])} question(s)", inline=True)
+        em.add_field(
+            name="Questions / Logo",
+            value=f"{len(self.brief.get('questions') or [])} Q(s) · Logo: **{'Set' if has_logo else 'Not set (/logo)'}**",
+            inline=True,
+        )
 
         tpl_label = dict(TEMPLATES).get(self.template, self.template)
         deliv_label = (self.brief.get("deliverable_type") or "mixed").replace("_", " ").title()
@@ -771,6 +778,20 @@ class ProfilesPanelView(discord.ui.View):
         btn_add.callback = _add
         self.add_item(btn_add)
 
+        btn_logo = discord.ui.Button(label="Upload University Logo", style=discord.ButtonStyle.primary, row=0)
+
+        async def _logo_hint(inter: discord.Interaction):
+            await inter.response.send_message(
+                "**Two easy ways to upload your University Logo:**\n"
+                "1. Run **`/logo`** anywhere and attach your PNG/JPG logo directly.\n"
+                f"2. Or simply **drag & drop** your PNG/JPG university logo image right here in `#{CH_PROFILES}`!\n"
+                "It will automatically appear centered below your university name on every title page.",
+                ephemeral=True,
+            )
+
+        btn_logo.callback = _logo_hint
+        self.add_item(btn_logo)
+
         btn_refresh = discord.ui.Button(label="Refresh List", style=discord.ButtonStyle.secondary, row=0)
 
         async def _ref(inter: discord.Interaction):
@@ -816,22 +837,40 @@ class LogoAssignView(discord.ui.View):
         super().__init__(timeout=300)
         self.logo_filename = logo_filename
         profs = db.list_profiles()
-        if profs:
-            sel = discord.ui.Select(
-                placeholder="Attach this University Logo to which Student Profile?",
-                options=[discord.SelectOption(label=p["label"][:95], value=str(p["id"])) for p in profs[:25]],
+        opts = [
+            discord.SelectOption(
+                label="Apply to ALL Student Profiles + Default (Recommended)",
+                value="all",
+                description="Sets this university logo on every profile and default cover page",
             )
+        ]
+        for p in profs[:24]:
+            opts.append(discord.SelectOption(label=p["label"][:95], value=str(p["id"])))
+        sel = discord.ui.Select(
+            placeholder="Attach this University Logo to which Student Profile(s)?",
+            options=opts,
+        )
 
-            async def _assign(inter: discord.Interaction):
-                pid = int(sel.values[0])
+        async def _assign(inter: discord.Interaction):
+            val = sel.values[0]
+            db.update_settings({"default_student_details": {"logo_filename": self.logo_filename}})
+            if val == "all":
+                for p in db.list_profiles():
+                    db.update_profile(p["id"], {"logo_filename": self.logo_filename})
+                await inter.response.edit_message(
+                    content=f"University logo applied to **ALL student profiles** and saved as default (`{self.logo_filename}`).",
+                    view=None,
+                )
+            else:
+                pid = int(val)
                 p = db.update_profile(pid, {"logo_filename": self.logo_filename})
                 await inter.response.edit_message(
                     content=f"University logo attached to **{p['label']}**.",
                     view=None,
                 )
 
-            sel.callback = _assign
-            self.add_item(sel)
+        sel.callback = _assign
+        self.add_item(sel)
 
 
 class CoursesPanelView(discord.ui.View):
@@ -910,11 +949,12 @@ class SettingsPanelView(discord.ui.View):
         em.add_field(name="Default Template", value=dict(TEMPLATES).get(s["default_template"], s["default_template"]), inline=True)
         em.add_field(name="Default Humanize", value="ON" if s["default_humanize"] else "OFF", inline=True)
         em.add_field(
-            name="HEC Formatting Toggles",
+            name="HEC Formatting & Logo",
             value=(
                 f"Cover Page: **{'ON' if fp.get('cover_page', True) else 'OFF'}** · "
                 f"TOC: **{'ON' if fp.get('toc', False) else 'OFF'}** · "
-                f"Page Numbers: **{'ON' if fp.get('page_numbers', True) else 'OFF'}**"
+                f"Page Numbers: **{'ON' if fp.get('page_numbers', True) else 'OFF'}** · "
+                f"University Logo: **{'Set' if (s.get('default_student_details') or {}).get('logo_filename') else 'Not set (run /logo)'}**"
             ),
             inline=False,
         )
@@ -1134,14 +1174,15 @@ async def on_message(message: discord.Message):
             if data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8"):
                 out_name = f"logo_disc_{uuid.uuid4().hex[:10]}{ext}"
                 (db.ASSETS_DIR / out_name).write_bytes(data)
+                db.update_settings({"default_student_details": {"logo_filename": out_name}})
                 profs = db.list_profiles()
                 if not profs:
-                    await message.reply("Create a student profile first using **+ Add Student Profile**, then upload the logo again.")
+                    await message.reply(f"University logo saved as **Default Logo** (`{out_name}`). It will automatically appear on every new cover page!")
                 elif len(profs) == 1:
                     p = db.update_profile(profs[0]["id"], {"logo_filename": out_name})
-                    await message.reply(f"University logo saved to **{p['label']}**.")
+                    await message.reply(f"University logo saved to **{p['label']}** and set as default.")
                 else:
-                    await message.reply("Select which student profile should use this logo:", view=LogoAssignView(out_name))
+                    await message.reply("Select which student profile(s) should use this logo:", view=LogoAssignView(out_name))
         return
 
     # 2. Main Output-Only Assignment Drop Zone (#assignments-drop)
@@ -1187,6 +1228,47 @@ async def cmd_setup(inter: discord.Interaction):
         else "All AI Assignment Maker channels and control panels are already set up!"
     )
     await inter.followup.send(msg, ephemeral=True)
+
+
+@bot.tree.command(name="logo", description="Upload a University Logo (PNG/JPG) to appear on your assignment title pages.")
+@app_commands.describe(
+    image="University logo image file (.png or .jpg)",
+    apply_to_all="Apply this logo to all saved student profiles and default settings (default: True)",
+)
+async def cmd_logo(inter: discord.Interaction, image: discord.Attachment, apply_to_all: bool = True):
+    ext = Path(image.filename or "").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg"):
+        await inter.response.send_message("Please upload a valid **PNG** or **JPG/JPEG** image file.", ephemeral=True)
+        return
+    await inter.response.defer(ephemeral=True, thinking=True)
+    data = await image.read()
+    if not data or len(data) > 10 * 1024 * 1024 or not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8")):
+        await inter.followup.send("Invalid or oversized image file (must be a valid PNG/JPG under 10 MB).", ephemeral=True)
+        return
+
+    out_name = f"logo_disc_{uuid.uuid4().hex[:10]}{ext}"
+    (db.ASSETS_DIR / out_name).write_bytes(data)
+    db.update_settings({"default_student_details": {"logo_filename": out_name}})
+
+    profs = db.list_profiles()
+    if apply_to_all:
+        for p in profs:
+            db.update_profile(p["id"], {"logo_filename": out_name})
+        em = discord.Embed(
+            title="University Logo Updated",
+            description=(
+                f"Saved `{image.filename}` and applied it to **default settings**"
+                + (f" and all **{len(profs)} student profile(s)**." if profs else ".")
+                + "\nIt will appear centered below your university name on every generated title page."
+            ),
+            color=discord.Color.green(),
+        )
+        em.set_thumbnail(url=image.url)
+        await inter.followup.send(embed=em, ephemeral=True)
+    elif profs:
+        await inter.followup.send("Choose which student profile(s) should use this university logo:", view=LogoAssignView(out_name), ephemeral=True)
+    else:
+        await inter.followup.send(f"Saved `{image.filename}` as your **default university logo**.", ephemeral=True)
 
 
 @bot.tree.command(name="profiles", description="Manage multiple student profiles (Submitted By, Roll No, University Logo).")
