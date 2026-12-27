@@ -43,11 +43,27 @@ from app import db, export, extract, llm, workflow
 db.init()
 
 CATEGORY_NAME = "AI Assignment Maker"
+PUBLIC_CATEGORY_NAME = "AI Assignment by Ehtisham"
 CH_DROP = "assignments-drop"
 CH_PROFILES = "student-profiles"
+CH_STUDENT_INFO = "student-info"
 CH_COURSES = "courses-info"
 CH_SETTINGS = "bot-settings"
 CH_HISTORY = "assignment-history"
+
+DEV_CREDIT_TEXT = "Developed by Ehtisham Tahir · GitHub: @1ehtishamtahir"
+DEV_CREDIT_MD = "Developed by **Ehtisham Tahir** · GitHub: [@1ehtishamtahir](https://github.com/1ehtishamtahir)"
+
+
+def _is_primary_guild(guild_id: int | None) -> bool:
+    return guild_id is None or str(guild_id) == str(db.PRIMARY_GUILD_ID)
+
+
+def _is_guild_admin(inter: discord.Interaction) -> bool:
+    if _is_primary_guild(inter.guild_id):
+        return True
+    perms = getattr(inter.user, "guild_permissions", None)
+    return bool(perms and perms.administrator)
 
 TEMPLATES = [
     ("hec_standard", "HEC Standard"),
@@ -606,8 +622,10 @@ class AssignmentConfirmView(discord.ui.View):
             ),
             inline=False,
         )
+        footer_parts = [DEV_CREDIT_TEXT]
         if self.brief.get("ai_summary"):
-            em.set_footer(text=f"{self.brief.get('analysis_model') or 'AI'} · {self.brief['ai_summary'][:140]}")
+            footer_parts.insert(0, f"{self.brief.get('analysis_model') or 'AI'} · {self.brief['ai_summary'][:100]}")
+        em.set_footer(text=" | ".join(footer_parts))
         return em
 
     def _build_items(self) -> None:
@@ -858,6 +876,7 @@ async def _deliver_exports(channel: Any, guild: discord.Guild | None, res: dict[
     em.add_field(name="Student", value=f"{cfg.get('student_name') or '—'} ({cfg.get('student_id') or '—'})", inline=True)
     em.add_field(name="Course", value=f"{cfg.get('course_code') or ''} {cfg.get('course') or '—'}".strip(), inline=True)
     em.add_field(name="AI Score / QA", value=f"{score_txt} · {qa.get('total_words', 0)} words · QA: {qa_status}", inline=True)
+    em.set_footer(text=DEV_CREDIT_TEXT)
 
     await channel.send(embed=em, files=files, view=PostExportView(proj["id"], guild_id=guild.id if guild else None))
 
@@ -878,9 +897,9 @@ async def _deliver_exports(channel: Any, guild: discord.Guild | None, res: dict[
 # ---------------------------------------------------------------------------
 
 def _db_badge_text(guild_id: int | None) -> str:
-    if guild_id is None or str(guild_id) == str(db.PRIMARY_GUILD_ID):
-        return "Database: Primary Server DB (Isolated)"
-    return f"Database: Dedicated Server DB (guilds/{guild_id}/app.db)"
+    if _is_primary_guild(guild_id):
+        return f"Primary Server DB · {DEV_CREDIT_TEXT}"
+    return f"Isolated Server DB · {DEV_CREDIT_TEXT}"
 
 
 class ProfilesPanelView(discord.ui.View):
@@ -900,10 +919,11 @@ class ProfilesPanelView(discord.ui.View):
         with db.guild_context(self.guild_id):
             profs = db.list_profiles()
         em = discord.Embed(
-            title="Student Profiles Manager",
+            title="Student Info & Profiles Manager",
             description=(
                 "Create, edit, switch default, or delete student profiles (Submitted By, Roll No, Section, Semester, University, Department).\n"
-                "To attach a **University Logo**, run **`/logo`** or drop any PNG/JPG image directly into this channel!"
+                "To attach a **University Logo**, run **`/logo`** or drop any PNG/JPG image directly into this channel!\n"
+                f"{DEV_CREDIT_MD}"
             ),
             color=discord.Color.from_rgb(37, 78, 219),
         )
@@ -969,10 +989,11 @@ class ProfilesPanelView(discord.ui.View):
         )
 
         async def _logo_hint(inter: discord.Interaction):
+            ch_label = CH_PROFILES if _is_primary_guild(inter.guild_id or self.guild_id) else CH_STUDENT_INFO
             await inter.response.send_message(
                 "**Two easy ways to upload your University Logo:**\n"
                 "1. Run **`/logo`** anywhere and attach your PNG/JPG logo directly.\n"
-                f"2. Or simply **drag & drop** your PNG/JPG university logo image right here in `#{CH_PROFILES}`!\n"
+                f"2. Or simply **drag & drop** your PNG/JPG university logo image right here in `#{ch_label}`!\n"
                 "It will automatically appear centered below your university name on every title page.",
                 ephemeral=True,
             )
@@ -1353,28 +1374,54 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 
 async def provision_guild_channels(guild: discord.Guild) -> list[str]:
-    """Create the AI Assignment Maker category, all 5 channels, and post interactive panels."""
-    cat = discord.utils.get(guild.categories, name=CATEGORY_NAME)
+    """
+    Provision channels per server role:
+      - Primary server (AI Assignment Maker): Full admin access — all 5 channels.
+      - Secondary / Public server (e.g. AI Assignment by Ehtisham): Restricted clean access —
+        ONLY #assignments-drop, #student-info, and read-only #assignment-history (no #bot-settings or #courses-info).
+    """
+    is_primary = _is_primary_guild(guild.id)
+    cat_name = CATEGORY_NAME if is_primary else PUBLIC_CATEGORY_NAME
+    cat = discord.utils.get(guild.categories, name=cat_name)
     if not cat:
-        cat = await guild.create_category(CATEGORY_NAME)
+        cat = await guild.create_category(cat_name)
 
-    specs = [
-        (CH_DROP, "Upload assignment files (PDF, DOCX, PNG, JPG) or paste instructions here. Output-only workflow."),
-        (CH_PROFILES, "Create & switch between multiple student profiles and upload university logos."),
-        (CH_COURSES, "Save your courses (Course Code, Subject, Instructor) for automatic matching."),
-        (CH_SETTINGS, "Control Gemini model, HEC formatting, Humanize default, Cover Page, and TOC."),
-        (CH_HISTORY, "Automatic log of generated DOCX and PDF assignment exports."),
-    ]
+    if is_primary:
+        specs = [
+            (CH_DROP, "Upload assignment files (PDF, DOCX, PNG, JPG) or paste instructions here. Output-only workflow.", False),
+            (CH_PROFILES, "Create & switch between multiple student profiles and upload university logos.", False),
+            (CH_COURSES, "Save your courses (Course Code, Subject, Instructor) for automatic matching.", False),
+            (CH_SETTINGS, "Control Gemini model, HEC formatting, Humanize default, Cover Page, and TOC.", False),
+            (CH_HISTORY, "Automatic log of generated DOCX and PDF assignment exports.", False),
+        ]
+    else:
+        specs = [
+            (CH_DROP, f"Drop your assignment file (PDF, DOCX, PNG, JPG) or paste questions here. {DEV_CREDIT_TEXT}", False),
+            (CH_STUDENT_INFO, f"Add/edit student details (Submitted By, Roll No, University) & drop university logos here. {DEV_CREDIT_TEXT}", False),
+            (CH_HISTORY, f"Automatic archive of completed assignment DOCX & PDF exports. {DEV_CREDIT_TEXT}", True),
+        ]
+
     created: list[str] = []
     channels: dict[str, discord.TextChannel] = {}
-    for name, topic in specs:
+    for name, topic, read_only in specs:
         ch = discord.utils.get(guild.text_channels, name=name)
+        overwrites = None
+        if read_only and guild.me:
+            overwrites = {
+                guild.default_role: discord.PermissionOverwrite(send_messages=False, add_reactions=False),
+                guild.me: discord.PermissionOverwrite(send_messages=True, attach_files=True, embed_links=True),
+            }
         if not ch:
-            ch = await guild.create_text_channel(name, category=cat, topic=topic)
+            ch = await guild.create_text_channel(name, category=cat, topic=topic, overwrites=overwrites)
             created.append(f"#{name}")
+        elif read_only and overwrites:
+            try:
+                await ch.set_permissions(guild.default_role, send_messages=False, add_reactions=False)
+            except Exception:
+                pass
         channels[name] = ch
 
-    # Post OR live-refresh interactive panels in management channels so buttons NEVER go stale after bot restarts!
+    # Post OR live-refresh interactive panels so buttons NEVER go stale after bot restarts!
     async def _post_or_refresh(ch: discord.TextChannel, view_cls):
         existing_msg = None
         async for msg in ch.history(limit=15):
@@ -1394,28 +1441,40 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
         except Exception:
             pass
 
-    await _post_or_refresh(channels[CH_PROFILES], ProfilesPanelView)
-    await _post_or_refresh(channels[CH_COURSES], CoursesPanelView)
-    await _post_or_refresh(channels[CH_SETTINGS], SettingsPanelView)
+    if is_primary:
+        await _post_or_refresh(channels[CH_PROFILES], ProfilesPanelView)
+        await _post_or_refresh(channels[CH_COURSES], CoursesPanelView)
+        await _post_or_refresh(channels[CH_SETTINGS], SettingsPanelView)
+    else:
+        await _post_or_refresh(channels[CH_STUDENT_INFO], ProfilesPanelView)
 
-    # Short welcome card in #assignments-drop only once
+    # Welcome card in #assignments-drop with Developer Credits
     drop = channels[CH_DROP]
-    has_drop = False
+    existing_drop = None
     async for msg in drop.history(limit=5):
-        if msg.author.id == bot.user.id:
-            has_drop = True
+        if msg.author.id == bot.user.id and msg.embeds:
+            existing_drop = msg
             break
-    if not has_drop:
-        em = discord.Embed(
-            title="Drop Any Assignment Here",
-            description=(
-                "Upload a **PDF, DOCX, PNG, or JPG** — or paste your assignment text.\n"
-                "I will automatically extract course details & questions, show verification buttons/dropdowns, "
-                "verify math/logic programmatically, format to **HEC standards**, and reply with your **DOCX + PDF**."
-            ),
-            color=discord.Color.from_rgb(37, 78, 219),
-        )
-        await drop.send(embed=em)
+    em_drop = discord.Embed(
+        title="AI Assignment by Ehtisham — Drop Any Assignment Here" if not is_primary else "Drop Any Assignment Here",
+        description=(
+            "Upload a **PDF, DOCX, PNG, or JPG** — or paste your assignment text directly in this channel.\n"
+            "1. Add your student details & university logo in "
+            + (f"`#{CH_PROFILES}`" if is_primary else f"`#{CH_STUDENT_INFO}`")
+            + " (or run `/logo`).\n"
+            "2. Drop your assignment here → verify details with buttons → receive **HEC-formatted DOCX + PDF**.\n\n"
+            f"{DEV_CREDIT_MD}"
+        ),
+        color=discord.Color.from_rgb(37, 78, 219),
+    )
+    em_drop.set_footer(text=_db_badge_text(guild.id))
+    if existing_drop is not None:
+        try:
+            await existing_drop.edit(embed=em_drop)
+        except Exception:
+            pass
+    else:
+        await drop.send(embed=em_drop)
     return created
 
 
@@ -1459,8 +1518,8 @@ async def on_message(message: discord.Message):
     ch_name = getattr(message.channel, "name", "")
     gid = message.guild.id if message.guild else None
 
-    # 1. University Logo drop inside #student-profiles
-    if ch_name == CH_PROFILES and message.attachments:
+    # 1. University Logo drop inside #student-profiles or #student-info
+    if ch_name in (CH_PROFILES, CH_STUDENT_INFO) and message.attachments:
         att = message.attachments[0]
         ext = Path(att.filename).suffix.lower()
         if ext in (".png", ".jpg", ".jpeg"):
@@ -1520,17 +1579,23 @@ async def on_message(message: discord.Message):
 # Slash Commands
 # ---------------------------------------------------------------------------
 
-@bot.tree.command(name="setup", description="Create all AI Assignment Maker channels and interactive control panels.")
+@bot.tree.command(name="setup", description="Create or refresh AI Assignment Maker channels and interactive panels (Admin only on public servers).")
 async def cmd_setup(inter: discord.Interaction):
     if not inter.guild:
         await inter.response.send_message("Run `/setup` inside a Discord server.", ephemeral=True)
         return
+    if not _is_guild_admin(inter):
+        await inter.response.send_message(
+            f"Admin only — server setup is managed by **Ehtisham Tahir** ({DEV_CREDIT_MD}).",
+            ephemeral=True,
+        )
+        return
     await inter.response.defer(ephemeral=True, thinking=True)
     created = await provision_guild_channels(inter.guild)
     msg = (
-        f"Created channels: {', '.join(created)} and posted all interactive control panels ({_db_badge_text(inter.guild_id)})."
+        f"Created channels: {', '.join(created)} and posted all interactive panels ({_db_badge_text(inter.guild_id)})."
         if created
-        else f"Refreshed all interactive control panels for **{inter.guild.name}** ({_db_badge_text(inter.guild_id)})."
+        else f"Refreshed all interactive panels for **{inter.guild.name}** ({_db_badge_text(inter.guild_id)})."
     )
     await inter.followup.send(msg, ephemeral=True)
 
@@ -1590,14 +1655,26 @@ async def cmd_profiles(inter: discord.Interaction):
     await inter.response.send_message(embed=v.build_embed(), view=v, ephemeral=True)
 
 
-@bot.tree.command(name="courses", description="Manage saved courses and instructors.")
+@bot.tree.command(name="courses", description="Manage saved courses and instructors (Admin only on public servers).")
 async def cmd_courses(inter: discord.Interaction):
+    if not _is_guild_admin(inter):
+        await inter.response.send_message(
+            f"Course management is restricted on this server. Drop your assignment in `#{CH_DROP}` and edit course details on the prompt card!\n{DEV_CREDIT_MD}",
+            ephemeral=True,
+        )
+        return
     v = CoursesPanelView(guild_id=inter.guild_id)
     await inter.response.send_message(embed=v.build_embed(), view=v, ephemeral=True)
 
 
-@bot.tree.command(name="settings", description="Control Gemini model, HEC template, Humanize, Cover Page, and TOC.")
+@bot.tree.command(name="settings", description="Control Gemini model, HEC template, Humanize, Cover Page, and TOC (Admin only).")
 async def cmd_settings(inter: discord.Interaction):
+    if not _is_guild_admin(inter):
+        await inter.response.send_message(
+            f"Bot settings are locked to Server Administrators only.\n{DEV_CREDIT_MD}",
+            ephemeral=True,
+        )
+        return
     v = SettingsPanelView(guild_id=inter.guild_id)
     await inter.response.send_message(embed=v.build_embed(), view=v, ephemeral=True)
 
