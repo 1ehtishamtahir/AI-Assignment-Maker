@@ -450,3 +450,89 @@ def test_verification_endpoint_revert_and_lms_export_filename():
     assert "CSAL3242_Assignment_2_FA23-BCS-045.docx" in cd
 
 
+def test_multiple_student_profiles_and_courses_api():
+    p1 = client.post(
+        "/api/profiles",
+        json={
+            "label": "Ehtisham (ADPCS-3)",
+            "student_name": "Ehtisham Tahir",
+            "student_id": "FA23-BCS-045",
+            "institution": "UCP Lahore",
+            "section": "ADPCS-3",
+        },
+    ).json()
+    p2 = client.post(
+        "/api/profiles",
+        json={
+            "label": "Ali (BSCS-6A)",
+            "student_name": "Ali Raza",
+            "student_id": "FA23-BCS-099",
+            "institution": "NUST Islamabad",
+            "section": "BSCS-6A",
+        },
+    ).json()
+    assert p1["is_default"] is True
+    assert p2["is_default"] is False
+    assert len(client.get("/api/profiles").json()) == 2
+
+    # Upload logo to profile 2 & switch default
+    lres = client.post(f"/api/profiles/{p2['id']}/logo", files={"file": ("nust.png", _make_png())})
+    assert lres.status_code == 200
+    assert lres.json()["profile"]["logo_filename"]
+    upd = client.patch(f"/api/profiles/{p2['id']}", json={"is_default": True}).json()
+    assert upd["is_default"] is True
+
+    # Courses CRUD + match
+    c1 = client.post(
+        "/api/courses",
+        json={
+            "course_code": "CSAL3242",
+            "course_name": "Artificial Intelligence",
+            "instructor": "Sir Tanveer Ahmed",
+            "citation_style": "APA",
+        },
+    ).json()
+    assert c1["course_code"] == "CSAL3242"
+    matched = db.match_saved_course("CSAL3242", "")
+    assert matched and matched["instructor"] == "Sir Tanveer Ahmed"
+    assert client.delete(f"/api/courses/{c1['id']}").status_code == 200
+    assert client.delete(f"/api/profiles/{p1['id']}").status_code == 200
+    assert client.delete(f"/api/profiles/{p2['id']}").status_code == 200
+
+
+def test_deliverable_type_shared_context_and_critique_improve_endpoint():
+    pid = client.post("/api/projects", json={"title": "DBMS Lab"}).json()["id"]
+    raw_text = (
+        "Course: Database Management Systems\n"
+        "Scenario: FoodExpress.accdb MS Access Database.\n"
+        "Table: RESTAURANT (Restaurant_ID, Restaurant_Name, City, Rating)\n"
+        "Table: MENU_ITEM (Item_ID, Restaurant_ID, Item_Name, Price)\n\n"
+        "Question 1: Write SQL DDL CREATE TABLE statements for RESTAURANT and MENU_ITEM.\n"
+    )
+    assert client.put(f"/api/projects/{pid}/text", json={"text": raw_text}).status_code == 200
+    proj = client.post(f"/api/projects/{pid}/analyze").json()
+    b = proj["brief"]
+    assert b["deliverable_type"] == "sql_database"
+    assert "Restaurant_ID" in b["shared_context"]
+
+    proj = client.put(f"/api/projects/{pid}/brief", json={"brief": b}).json()
+    sid = proj["sections"][0]["id"]
+
+    # Put a weak unfenced draft, then invoke the critique-improve endpoint
+    assert client.put(
+        f"/api/projects/{pid}/sections/{sid}",
+        json={"edited_text": "CREATE TABLE RESTAURANT (RestaurantID INT PRIMARY KEY);"},
+    ).status_code == 200
+
+    res = client.post(f"/api/projects/{pid}/sections/{sid}/critique-improve")
+    assert res.status_code == 200
+    updated = res.json()
+    sec = updated["sections"][0]
+    assert sec["ai_score"] is not None
+    assert isinstance(sec["ai_feedback"], dict)
+    assert updated["quality_report"]["deliverable_type"] == "sql_database"
+    assert updated["quality_report"]["average_ai_score"] is not None
+
+
+
+

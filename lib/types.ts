@@ -29,6 +29,7 @@ export interface BriefQuestion {
   text: string;
   marks?: string;
   target_words?: number | null;
+  deliverable?: string;
   hint?: string;
 }
 
@@ -38,6 +39,16 @@ export interface AssignmentBrief {
   title: string;
   subject: string;
   ai_summary?: string;
+  deliverable_type?:
+    | "sql_database"
+    | "programming_code"
+    | "math_algorithm"
+    | "case_study_analysis"
+    | "essay_theory"
+    | "short_answer_practical"
+    | "mixed"
+    | string;
+  shared_context?: string;
   mode_reason?: string;
   analysis_source?: "ai" | "heuristic";
   analysis_model?: string;
@@ -64,6 +75,17 @@ export interface AssignmentBrief {
   confirmed_by_user: boolean;
 }
 
+export interface SectionAiFeedback {
+  score?: number;
+  verdict?: "excellent" | "good" | "needs_improvement" | string;
+  matches_deliverable_type?: boolean;
+  strengths?: string[];
+  issues?: string[];
+  fix_instructions?: string;
+  iterations?: number;
+  deliverable_type?: string;
+}
+
 export interface AssignmentSection {
   id: number;
   project_id: number;
@@ -76,6 +98,8 @@ export interface AssignmentSection {
   status: "pending" | "generating" | "done" | "edited" | "error";
   warnings: string[];
   error: string;
+  ai_score?: number | null;
+  ai_feedback?: SectionAiFeedback;
   word_count: number;
   updated_at: string;
 }
@@ -104,6 +128,8 @@ export interface QualityReport {
   answered_count?: number;
   total_sections?: number;
   unanswered?: string[];
+  average_ai_score?: number | null;
+  deliverable_type?: string;
   ready_for_export?: boolean;
   checks?: QualityCheckItem[];
   section_warnings?: Array<{
@@ -164,6 +190,27 @@ export interface AssignmentProject {
   files: UploadedFileItem[];
   sections: AssignmentSection[];
   exports: DocumentExportItem[];
+}
+
+export interface StudentProfile {
+  id: number;
+  label: string;
+  student_name: string;
+  student_id: string;
+  institution: string;
+  department: string;
+  section: string;
+  semester: string;
+  logo_filename: string;
+  is_default: boolean;
+}
+
+export interface SavedCourse {
+  id: number;
+  course_code: string;
+  course_name: string;
+  instructor: string;
+  citation_style: string;
 }
 
 export interface UserSettings {

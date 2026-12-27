@@ -671,6 +671,99 @@ def solve_nqueens_problem(text: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
+# 3b. Deterministic SQL / Database Schema Verifier
+# ---------------------------------------------------------------------------
+
+def extract_schema_identifiers(context_text: str) -> dict[str, Any]:
+    """Extract exact table names and column names from pipe tables, Table(col1, col2), or Table: X / Columns: ..."""
+    tables: dict[str, set[str]] = {}
+    skip_tables = {"table", "entity", "relation", "field", "column", "attribute", "step", "node", "algorithm", "scenario", "database"}
+    skip_cols = {"field", "column", "attribute", "type", "rules", "description", "constraint", "constraints", "pk", "fk"}
+    text = context_text or ""
+
+    # Pattern 1: Pipe-delimited schema tables (| TABLE | FIELD | TYPE | RULES |)
+    for ln in text.splitlines():
+        if "|" not in ln:
+            continue
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if len(cells) >= 3:
+            tname, cname = cells[0], cells[1]
+            if (
+                re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,40}", tname)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,40}", cname)
+                and tname.lower() not in skip_tables
+                and cname.lower() not in skip_cols
+            ):
+                tables.setdefault(tname, set()).add(cname)
+
+    # Pattern 2: Relational notation "Table: RESTAURANT (Restaurant_ID, Restaurant_Name, City, Rating)"
+    for m in re.finditer(
+        r"(?:Table|Entity|Relation)\s*[:\-]?\s*`?([A-Za-z][A-Za-z0-9_]{1,40})`?\s*\(([^)\n]{3,400})\)",
+        text,
+        re.I,
+    ):
+        tname = m.group(1).strip()
+        if tname.lower() in skip_tables:
+            continue
+        for raw_c in m.group(2).split(","):
+            cname = re.split(r"[\s:(]", raw_c.strip().strip("`"))[0]
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,40}", cname) and cname.lower() not in skip_cols:
+                tables.setdefault(tname, set()).add(cname)
+
+    # Pattern 3: Two-line "Table: RESTAURANT\nColumns: Restaurant_ID, Restaurant_Name, City, Rating"
+    for m in re.finditer(
+        r"(?:Table|Entity|Relation)\s*[:\-]\s*`?([A-Za-z][A-Za-z0-9_]{1,40})`?\s*\n\s*(?:Columns?|Fields?|Attributes?)\s*[:\-]\s*([^\n]{3,400})",
+        text,
+        re.I,
+    ):
+        tname = m.group(1).strip()
+        if tname.lower() in skip_tables:
+            continue
+        for raw_c in m.group(2).split(","):
+            cname = re.split(r"[\s:(]", raw_c.strip().strip("`"))[0]
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,40}", cname) and cname.lower() not in skip_cols:
+                tables.setdefault(tname, set()).add(cname)
+
+    norm_tables = {k: sorted(v) for k, v in tables.items() if v}
+    flat_cols = sorted({c for cols in norm_tables.values() for c in cols})
+    return {"tables": norm_tables, "columns": flat_cols}
+
+
+def audit_sql_against_schema(text: str, schema_info: dict[str, Any]) -> list[str]:
+    """Catch hallucinated SQL column names or missing SQL code blocks when an assignment defines a DB schema."""
+    errors: list[str] = []
+    tables = schema_info.get("tables") or {}
+    if not tables:
+        return errors
+
+    # Check if SQL statements were written as raw unfenced text instead of ```sql blocks
+    prose_only = re.sub(r"```[^\n]*\n[\s\S]*?```", "", text)
+    if re.search(r"^\s*(?:CREATE\s+TABLE|ALTER\s+TABLE|INSERT\s+INTO|SELECT\s+.+\s+FROM|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b", prose_only, re.I | re.M):
+        errors.append("Contains raw unfenced SQL statements in prose — wrap every SQL query inside a ```sql code block.")
+
+    # Check for commonly hallucinated column abbreviations (e.g. RestaurantID instead of Restaurant_ID)
+    # Inspect fenced SQL blocks AND any raw unfenced SQL statements
+    all_cols_lower = {c.lower() for cols in tables.values() for c in cols}
+    sql_blocks = re.findall(r"```(?:sql)?\n([\s\S]*?)```", text, re.I)
+    if not sql_blocks and re.search(r"\b(?:CREATE\s+TABLE|SELECT\s+|INSERT\s+INTO|ALTER\s+TABLE)\b", text, re.I):
+        sql_blocks = [text]
+    for blk in sql_blocks:
+        for tname, cols in tables.items():
+            if re.search(rf"\b{re.escape(tname)}\b", blk, re.I):
+                for col in cols:
+                    if "_" in col:
+                        no_underscore = col.replace("_", "")
+                        if (
+                            no_underscore.lower() not in all_cols_lower
+                            and re.search(rf"\b{re.escape(no_underscore)}\b", blk, re.I)
+                        ):
+                            errors.append(
+                                f"SQL query used '{no_underscore}' instead of the exact schema column '{col}' from table {tname}."
+                            )
+    return errors
+
+
+# ---------------------------------------------------------------------------
 # 4. Safe Python Verification Sandbox (for general math/algorithmic questions)
 # ---------------------------------------------------------------------------
 
@@ -717,10 +810,22 @@ def safe_exec_python(code: str) -> str:
 # 5. Unified Ground-Truth Computation & Prompt Formatting
 # ---------------------------------------------------------------------------
 
-def compute_verified_ground_truth(source_text: str) -> dict[str, Any]:
-    """Run all deterministic Python verifiers against a question's source text."""
+def compute_verified_ground_truth(source_text: str, shared_context: str = "") -> dict[str, Any]:
+    """Run all deterministic Python verifiers against a question's source text + shared scenario/schema."""
+    combined = (shared_context + "\n\n" + source_text).strip() if shared_context else source_text
     results: dict[str, Any] = {"solvers": [], "summary_block": ""}
     blocks: list[str] = []
+
+    schema_info = extract_schema_identifiers(combined)
+    if schema_info["tables"]:
+        results["sql_schema"] = schema_info
+        results["solvers"].append("sql_schema")
+        s_lines = [
+            "=== VERIFIED DATABASE SCHEMA (USE THESE EXACT TABLE & COLUMN NAMES — DO NOT RENAME OR ABBREVIATE) ==="
+        ]
+        for tname, cols in schema_info["tables"].items():
+            s_lines.append(f"  - Table `{tname}` exact columns: {', '.join(cols)}")
+        blocks.append("\n".join(s_lines))
 
     g = solve_graph_problem(source_text)
     if g:
@@ -945,8 +1050,10 @@ def audit_section_output(text: str, ground_truth: dict[str, Any] | None = None) 
                                 f"so h(n) ≤ h*(n) is {hv <= hsv}, not '{row[adm_col]}'."
                             )
 
-    # 3. Ground-truth prose verification
+    # 3. Ground-truth prose & SQL schema verification
     if ground_truth:
+        if ground_truth.get("sql_schema"):
+            errors.extend(audit_sql_against_schema(clean, ground_truth["sql_schema"]))
         g = ground_truth.get("graph")
         if g:
             if g.get("asks_search_run") and g.get("start") != g.get("goal") and g.get("astar") and g["astar"]["found"]:

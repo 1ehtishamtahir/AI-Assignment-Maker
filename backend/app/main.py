@@ -43,6 +43,8 @@ def _serialize_brief(pid: int) -> dict[str, Any] | None:
         "title": b["title"],
         "subject": b["subject"],
         "ai_summary": meta.get("ai_summary") or "",
+        "deliverable_type": meta.get("deliverable_type") or "mixed",
+        "shared_context": meta.get("shared_context") or "",
         "mode_reason": meta.get("mode_reason") or "",
         "analysis_source": meta.get("analysis_source") or "heuristic",
         "analysis_model": meta.get("analysis_model") or "",
@@ -85,6 +87,7 @@ def _full_project(row: dict[str, Any]) -> dict[str, Any]:
     )
     for s in sections:
         s["warnings"] = db.jload(s.pop("warnings_json"), [])
+        s["ai_feedback"] = db.jload(s.pop("ai_feedback_json", "{}"), {})
         active = (s["edited_text"] or s["generated_text"] or "").strip()
         s["word_count"] = len(active.split()) if active else 0
     exports = db.q(
@@ -250,11 +253,12 @@ def duplicate_project(pid: int):
         db.run(
             """INSERT INTO assignment_sections(
                 project_id, ord, question_number, heading, source_text,
-                generated_text, edited_text, status, warnings_json, error, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                generated_text, edited_text, status, warnings_json, error, ai_score, ai_feedback_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 new_pid, sec["ord"], sec["question_number"], sec["heading"], sec["source_text"],
-                sec["generated_text"], sec["edited_text"], sec["status"], sec["warnings_json"], "", ts,
+                sec["generated_text"], sec["edited_text"], sec["status"], sec["warnings_json"], "",
+                sec.get("ai_score"), sec.get("ai_feedback_json") or "{}", ts,
             ),
         )
     return _full_project(_project_or_404(new_pid))
@@ -370,6 +374,8 @@ def confirm_brief(pid: int, body: BriefSaveReq):
         "format_requirements": b.get("format_requirements") or [],
         "metadata": {
             "ai_summary": b.get("ai_summary") or "",
+            "deliverable_type": b.get("deliverable_type") or "mixed",
+            "shared_context": b.get("shared_context") or "",
             "mode_reason": b.get("mode_reason") or "",
             "analysis_source": b.get("analysis_source") or "heuristic",
             "analysis_model": b.get("analysis_model") or "",
@@ -439,8 +445,8 @@ def confirm_brief(pid: int, body: BriefSaveReq):
         db.run(
             """INSERT INTO assignment_sections(
                 project_id, ord, question_number, heading, source_text,
-                generated_text, edited_text, status, warnings_json, error, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                generated_text, edited_text, status, warnings_json, error, ai_score, ai_feedback_json, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 pid,
                 idx,
@@ -452,6 +458,8 @@ def confirm_brief(pid: int, body: BriefSaveReq):
                 prev["status"] if keep else "pending",
                 prev["warnings_json"] if keep else "[]",
                 "",
+                prev.get("ai_score") if keep else None,
+                (prev.get("ai_feedback_json") or "{}") if keep else "{}",
                 ts,
             ),
         )
@@ -635,20 +643,42 @@ def revert_section(pid: int, sid: int):
     return _full_project(_project_or_404(pid))
 
 
+@app.post("/api/projects/{pid}/sections/{sid}/critique-improve")
+def critique_improve_section(pid: int, sid: int):
+    _project_or_404(pid)
+    if not db.q("SELECT id FROM assignment_sections WHERE id=? AND project_id=?", (sid, pid), one=True):
+        raise HTTPException(404, "Section not found.")
+    try:
+        workflow.improve_section_with_critic(pid, sid)
+    except llm.LLMError as e:
+        raise HTTPException(502, str(e))
+    return _full_project(_project_or_404(pid))
+
+
 @app.get("/api/projects/{pid}/sections/{sid}/verification")
 def get_section_verification(pid: int, sid: int):
     sec = db.q("SELECT * FROM assignment_sections WHERE id=? AND project_id=?", (sid, pid), one=True)
     if not sec:
         raise HTTPException(404, "Section not found.")
-    gt = verifier.compute_verified_ground_truth(sec.get("source_text") or "")
+    brief_row = db.q("SELECT * FROM assignment_briefs WHERE project_id=?", (pid,), one=True)
+    brief_dict = (
+        {"formatting_requirements": db.jload(brief_row["formatting_requirements_json"], {})}
+        if brief_row
+        else {}
+    )
+    shared_context, deliverable_type = workflow._build_shared_context(pid, brief_dict)
+    gt = verifier.compute_verified_ground_truth(sec.get("source_text") or "", shared_context=shared_context)
     active = (sec["edited_text"] or sec["generated_text"] or "").strip()
     qa_errors = verifier.audit_section_output(active, gt) if active else []
     return {
         "section_id": sid,
+        "deliverable_type": deliverable_type,
         "solvers": gt.get("solvers") or [],
         "summary_block": gt.get("summary_block") or "",
         "qa_errors": qa_errors,
         "passed": len(qa_errors) == 0,
+        "ai_score": sec.get("ai_score"),
+        "ai_feedback": db.jload(sec.get("ai_feedback_json") or "{}", {}),
     }
 
 
@@ -827,3 +857,93 @@ async def upload_section_image(pid: int, file: UploadFile = File(...), caption: 
         "url": f"/api/assets/{name}",
         "markdown": f"\n![{cap}](asset://{name})\n",
     }
+
+
+# ---------------------------------------------------------------------------
+# Multiple Student Profiles & Saved Courses API
+# ---------------------------------------------------------------------------
+
+class ProfileCreateReq(BaseModel):
+    label: str
+    student_name: str = ""
+    student_id: str = ""
+    institution: str = ""
+    department: str = ""
+    section: str = ""
+    semester: str = ""
+    logo_filename: str = ""
+    is_default: bool = False
+
+
+class ProfilePatchReq(BaseModel):
+    label: str | None = None
+    student_name: str | None = None
+    student_id: str | None = None
+    institution: str | None = None
+    department: str | None = None
+    section: str | None = None
+    semester: str | None = None
+    logo_filename: str | None = None
+    is_default: bool | None = None
+
+
+@app.get("/api/profiles")
+def api_list_profiles():
+    return db.list_profiles()
+
+
+@app.post("/api/profiles")
+def api_create_profile(body: ProfileCreateReq):
+    return db.create_profile(**body.model_dump())
+
+
+@app.patch("/api/profiles/{profile_id}")
+def api_patch_profile(profile_id: int, body: ProfilePatchReq):
+    patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    updated = db.update_profile(profile_id, patch)
+    if not updated:
+        raise HTTPException(404, "Student profile not found.")
+    return updated
+
+
+@app.post("/api/profiles/{profile_id}/logo")
+async def api_upload_profile_logo(profile_id: int, file: UploadFile = File(...)):
+    if not db.get_profile(profile_id):
+        raise HTTPException(404, "Student profile not found.")
+    data = await file.read()
+    name = _save_image_asset(f"logo_prof{profile_id}", file.filename or "logo.png", data)
+    updated = db.update_profile(profile_id, {"logo_filename": name})
+    return {"logo_filename": name, "url": f"/api/assets/{name}", "profile": updated}
+
+
+@app.delete("/api/profiles/{profile_id}")
+def api_delete_profile(profile_id: int):
+    if not db.delete_profile(profile_id):
+        raise HTTPException(404, "Student profile not found.")
+    return {"ok": True}
+
+
+class CourseCreateReq(BaseModel):
+    course_code: str = ""
+    course_name: str
+    instructor: str = ""
+    citation_style: str = "APA"
+
+
+@app.get("/api/courses")
+def api_list_courses():
+    return db.list_courses()
+
+
+@app.post("/api/courses")
+def api_create_course(body: CourseCreateReq):
+    if not body.course_name.strip():
+        raise HTTPException(400, "Course name is required.")
+    return db.create_course(body.course_code, body.course_name, body.instructor, body.citation_style)
+
+
+@app.delete("/api/courses/{course_id}")
+def api_delete_course(course_id: int):
+    if not db.delete_course(course_id):
+        raise HTTPException(404, "Course not found.")
+    return {"ok": True}

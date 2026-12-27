@@ -316,9 +316,24 @@ export function EditorStep({
                       <Circle className="h-3.5 w-3.5 shrink-0 text-stone-300" />
                     )}
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-medium">
-                        {s.heading || `Question ${s.question_number}`}
-                      </p>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <p className="truncate text-xs font-medium">
+                          {s.heading || `Question ${s.question_number}`}
+                        </p>
+                        {typeof s.ai_score === "number" && (
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                              s.ai_score >= 9
+                                ? "bg-emerald-100 text-emerald-800"
+                                : s.ai_score >= 7.5
+                                  ? "bg-indigo-100 text-indigo-800"
+                                  : "bg-amber-100 text-amber-900"
+                            }`}
+                          >
+                            {s.ai_score.toFixed(1)}/10
+                          </span>
+                        )}
+                      </div>
                       <p className="text-[11px] font-mono text-ink-subtle tabular-nums">
                         {s.word_count} words
                         {s.warnings.length > 0 ? ` · ${s.warnings.length} warn` : ""}
@@ -653,6 +668,86 @@ export function EditorStep({
           </Card>
         )}
 
+        {/* AI Professor Critic Score & Iterative Self-Improvement Loop */}
+        <Card className="border-indigo-200/80 bg-indigo-50/30 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-ink">
+              AI Critic Rating
+            </h3>
+            {typeof sec.ai_score === "number" ? (
+              <Badge
+                tone={sec.ai_score >= 9 ? "success" : sec.ai_score >= 7.5 ? "info" : "warn"}
+              >
+                {sec.ai_score.toFixed(1)} / 10
+              </Badge>
+            ) : (
+              <Badge tone="neutral">Not rated</Badge>
+            )}
+          </div>
+
+          {sec.ai_feedback && (sec.ai_feedback.strengths?.length || sec.ai_feedback.issues?.length) ? (
+            <div className="space-y-1.5 text-[11px]">
+              {sec.ai_feedback.matches_deliverable_type === false && (
+                <p className="rounded bg-amber-100 px-2 py-1 font-medium text-amber-950">
+                  Deliverable format mismatch detected — run improvement loop to rewrite in exact required format.
+                </p>
+              )}
+              {sec.ai_feedback.strengths && sec.ai_feedback.strengths.length > 0 && (
+                <p className="text-emerald-800">
+                  <strong>Strength:</strong> {sec.ai_feedback.strengths[0]}
+                </p>
+              )}
+              {sec.ai_feedback.issues && sec.ai_feedback.issues.length > 0 && (
+                <ul className="space-y-1 text-amber-900 list-disc pl-4">
+                  {sec.ai_feedback.issues.slice(0, 3).map((iss, idx) => (
+                    <li key={idx}>{iss}</li>
+                  ))}
+                </ul>
+              )}
+              {typeof sec.ai_feedback.iterations === "number" && sec.ai_feedback.iterations > 0 && (
+                <p className="font-mono text-[10px] text-ink-subtle">
+                  Refined across {sec.ai_feedback.iterations} critic round{sec.ai_feedback.iterations === 1 ? "" : "s"}
+                  {sec.ai_feedback.deliverable_type
+                    ? ` · ${sec.ai_feedback.deliverable_type.replace(/_/g, " ")}`
+                    : ""}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-[11px] text-ink-muted">
+              Grade this section out of 10 against the question &amp; shared schema, and automatically loop fixes until 9+/10.
+            </p>
+          )}
+
+          <Button
+            variant="secondary"
+            size="sm"
+            className="w-full"
+            disabled={isGenerating}
+            onClick={() =>
+              runAction("AI Critic rating & improving section in loop", async () => {
+                if (isDirty) {
+                  await api(`/api/projects/${project.id}/sections/${sec.id}`, {
+                    method: "PUT",
+                    json: { edited_text: activeText, heading: activeHeading },
+                  });
+                }
+                await api(`/api/projects/${project.id}/sections/${sec.id}/critique-improve`, {
+                  method: "POST",
+                });
+                setDrafts((d) => {
+                  const copy = { ...d };
+                  delete copy[sec.id];
+                  return copy;
+                });
+              })
+            }
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            AI Rate &amp; Improve Loop
+          </Button>
+        </Card>
+
         {/* Section AI Actions (Regenerate + Adjust Tone/Detail/Length + Humanize) */}
         <Card className="p-4 space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
@@ -747,13 +842,13 @@ export function EditorStep({
           </div>
         </Card>
 
-        {/* Programmatically Verified Ground Truth (when math/graph/N-Queens solver matched) */}
+        {/* Programmatically Verified Ground Truth (when math/graph/N-Queens/SQL schema solver matched) */}
         {verification && verification.solvers.length > 0 && (
           <Card className="border-emerald-200 bg-emerald-50/40 p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900">
                 <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
-                Python-Verified Math
+                Programmatic Verification
               </div>
               <button
                 type="button"
@@ -764,7 +859,7 @@ export function EditorStep({
               </button>
             </div>
             <p className="text-[11px] text-emerald-800">
-              Exact {verification.solvers.join(", ").replace(/_/g, " ")} ground truth computed deterministically before drafting.
+              Exact {verification.solvers.join(", ").replace(/_/g, " ")} ground truth checked deterministically before drafting.
             </p>
             {showGroundTruth && (
               <pre className="max-h-56 overflow-auto rounded-lg border border-emerald-200 bg-white p-2.5 font-mono text-[10px] leading-relaxed text-ink whitespace-pre-wrap">

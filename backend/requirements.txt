@@ -9,4 +9,6 @@ pillow
 httpx
 reportlab
 docx2pdf; sys_platform=='win32'
+discord.py
+python-dotenv
 pytest

@@ -16,7 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { API_BASE, api } from "@/lib/api";
-import type { AssignmentBrief, AssignmentProject, BriefQuestion, DocSettings } from "@/lib/types";
+import type { AssignmentBrief, AssignmentProject, BriefQuestion, DocSettings, StudentProfile } from "@/lib/types";
 import {
   Badge,
   Button,
@@ -24,8 +24,23 @@ import {
   CheckboxField,
   Field,
   Input,
+  Select,
   Textarea,
 } from "@/components/ui/primitives";
+
+const DELIVERABLE_OPTIONS = [
+  { id: "sql_database", label: "SQL / Database (Query-First)" },
+  { id: "programming_code", label: "Programming / Code" },
+  { id: "math_algorithm", label: "Math / Algorithms" },
+  { id: "case_study_analysis", label: "Case Study Analysis" },
+  { id: "essay_theory", label: "Academic Essay / Theory" },
+  { id: "short_answer_practical", label: "Practical / Short Answer" },
+  { id: "mixed", label: "Mixed Deliverables" },
+] as const;
+
+const DELIVERABLE_LABEL_MAP: Record<string, string> = Object.fromEntries(
+  DELIVERABLE_OPTIONS.map((d) => [d.id, d.label])
+);
 
 const MODES = [
   {
@@ -64,7 +79,40 @@ export function AnalysisStep({
   const [submittedBy, setSubmittedBy] = useState(project.doc_settings?.student_name || "");
   const [rollNo, setRollNo] = useState(project.doc_settings?.student_id || "");
   const [saveAsDefault, setSaveAsDefault] = useState(false);
+  const [profiles, setProfiles] = useState<StudentProfile[]>([]);
+  const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   const logoInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    api<StudentProfile[]>("/api/profiles").then(setProfiles).catch(() => {});
+  }, []);
+
+  const applyProfile = (profId: string) => {
+    setSelectedProfileId(profId);
+    const p = profiles.find((x) => String(x.id) === profId);
+    if (!p || !brief) return;
+    setSubmittedBy(p.student_name);
+    setRollNo(p.student_id);
+    if (p.institution) update("institution", p.institution);
+    if (p.department) update("department", p.department);
+    if (p.section && !brief.section) update("section", p.section);
+    if (p.semester && !brief.semester) update("semester", p.semester);
+    if (p.logo_filename) {
+      api(`/api/projects/${project.id}`, {
+        method: "PATCH",
+        json: {
+          doc_settings: {
+            ...(project.doc_settings || {}),
+            student_name: p.student_name,
+            student_id: p.student_id,
+            institution: p.institution || project.doc_settings?.institution || "",
+            department: p.department || project.doc_settings?.department || "",
+            logo_filename: p.logo_filename,
+          },
+        },
+      }).catch(() => {});
+    }
+  };
 
   useEffect(() => {
     setBrief(project.brief);
@@ -212,6 +260,11 @@ export function AnalysisStep({
                   ? `AI Analyzed · ${brief.analysis_model || "Gemini"}`
                   : "Offline Heuristic Parser"}
               </Badge>
+              {brief.deliverable_type && (
+                <Badge tone="info">
+                  Output: {DELIVERABLE_LABEL_MAP[brief.deliverable_type] || brief.deliverable_type}
+                </Badge>
+              )}
             </div>
             {brief.ai_summary && (
               <p className="text-xs leading-relaxed text-ink">{brief.ai_summary}</p>
@@ -376,12 +429,31 @@ export function AnalysisStep({
 
           {/* Submitted By & University Logo Card */}
           <Card className="p-5 space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">Submitted By &amp; University Details</h2>
-              <p className="mt-0.5 text-xs text-ink-muted">
-                Appears centered on your HEC-formatted cover page with your university logo.
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-ink">Submitted By &amp; University Details</h2>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  Pick a saved student profile or enter details for the HEC cover page.
+                </p>
+              </div>
             </div>
+
+            {profiles.length > 0 && (
+              <Field label="Switch Student Profile" htmlFor="brief-prof-select">
+                <Select
+                  id="brief-prof-select"
+                  value={selectedProfileId}
+                  onChange={(e) => applyProfile(e.target.value)}
+                >
+                  <option value="">Select a saved student profile…</option>
+                  {profiles.map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {p.label} {p.is_default ? "(Default)" : ""}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            )}
 
             {/* University Logo Uploader */}
             <div className="flex items-center gap-4 rounded-xl border border-line bg-stone-50/70 p-3">
@@ -558,6 +630,45 @@ export function AnalysisStep({
               </Button>
             </div>
 
+            {/* Deliverable Format & Shared Scenario / Schema Context */}
+            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/30 p-3.5 space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2 sm:items-end">
+                <Field
+                  label="Detected Output / Deliverable Style"
+                  htmlFor="brief-deliverable"
+                >
+                  <Select
+                    id="brief-deliverable"
+                    value={brief.deliverable_type || "mixed"}
+                    onChange={(e) => update("deliverable_type", e.target.value)}
+                  >
+                    {DELIVERABLE_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <p className="text-[11px] leading-relaxed text-ink-muted">
+                  Tells the AI solver &amp; AI Critic whether to lead with runnable SQL/code + output tables,
+                  verified math working, or academic prose.
+                </p>
+              </div>
+              <Field
+                label="Shared Scenario, Schema & Given Data (fed into every question)"
+                htmlFor="brief-shared-ctx"
+              >
+                <Textarea
+                  id="brief-shared-ctx"
+                  rows={3}
+                  placeholder="Database tables/column names, sample records, starter code, or scenario instructions shared across questions…"
+                  value={brief.shared_context || ""}
+                  onChange={(e) => update("shared_context", e.target.value)}
+                  className="font-mono text-xs"
+                />
+              </Field>
+            </div>
+
             <div className="space-y-3">
               {brief.questions.map((q, idx) => (
                 <div
@@ -575,6 +686,7 @@ export function AnalysisStep({
                       />
                       {q.marks && <Badge tone="neutral">{q.marks} marks</Badge>}
                       {q.target_words && <Badge tone="info">~{q.target_words} words</Badge>}
+                      {q.deliverable && <Badge tone="success">{q.deliverable}</Badge>}
                     </div>
                     <div className="flex items-center gap-1">
                       <Button

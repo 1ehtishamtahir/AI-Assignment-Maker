@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import docx
@@ -116,11 +117,30 @@ def test_safe_python_sandbox_allows_math_and_blocks_unsafe():
 
 def test_auto_retry_on_qa_failure(monkeypatch):
     q_nq = "4-Queens board is [1, 2, 4, 3]. Evaluate all pairs."
-    calls = {"n": 0}
+    calls = {"gen": 0, "critic": 0}
 
     def _fake_complete(system, prompt, json_mode=False, timeout=180, attachments=None):
-        calls["n"] += 1
-        if calls["n"] == 1:
+        if json_mode:
+            calls["critic"] += 1
+            if calls["gen"] == 1:
+                return json.dumps({
+                    "score": 5.5,
+                    "verdict": "needs_improvement",
+                    "matches_deliverable_type": True,
+                    "strengths": ["Has table"],
+                    "issues": ["Initial h = 1 is wrong; must be 2."],
+                    "fix_instructions": "Correct h to 2 and mark Q1 vs Q2 Attacking = Yes.",
+                })
+            return json.dumps({
+                "score": 9.8,
+                "verdict": "excellent",
+                "matches_deliverable_type": True,
+                "strengths": ["All 4-Queens pairs and h = 2 match verified math."],
+                "issues": [],
+                "fix_instructions": "",
+            })
+        calls["gen"] += 1
+        if calls["gen"] == 1:
             # First attempt has boolean contradiction + wrong h
             return (
                 "Initial h = 1.\n\n"
@@ -128,8 +148,8 @@ def test_auto_retry_on_qa_failure(monkeypatch):
                 "| --- | --- | --- | --- |\n"
                 "| Q1 vs Q2 | No | Yes | No |\n"
             )
-        # Second attempt receives QA feedback and fixes it!
-        assert "PREVIOUS DRAFT FAILED AUTOMATED QA AUDIT" in prompt
+        # Second attempt receives Critic + QA feedback and fixes it!
+        assert "PREVIOUS DRAFT FAILED CRITIC / QA REVIEW" in prompt
         return (
             "Initial h = 2.\n\n"
             "| Pair | Same Row | Diagonal Attack | Attacking |\n"
@@ -138,18 +158,21 @@ def test_auto_retry_on_qa_failure(monkeypatch):
             "| Q3 vs Q4 | No | Yes | Yes |\n"
         )
 
-    monkeypatch.setattr(llm, "active_model_label", lambda: ("gemini", "gemini-2.5-flash"))
+    monkeypatch.setattr(llm, "active_model_label", lambda: ("gemini", "gemini-3.8-flash"))
     monkeypatch.setattr(llm, "complete", _fake_complete)
 
-    text, errs = workflow._generate_verified_section_text(
+    text, errs, critique = workflow._generate_verified_section_text(
         "solve",
         {"title": "N-Queens", "subject": "AI"},
         {"question_number": "1", "source_text": q_nq},
         1,
         humanize=False,
     )
-    assert calls["n"] == 2
+    assert calls["gen"] == 2
+    assert calls["critic"] == 2
     assert errs == []
+    assert critique["score"] == 9.8
+    assert critique["iterations"] == 2
     assert "Initial h = 2." in text
 
 
@@ -283,4 +306,127 @@ def test_admissibility_only_graph_and_code_block_preservation(tmp_path):
     code_tables = [t for t in doc.tables if "x: Int ->" in t.cell(0, 0).text]
     assert len(code_tables) == 1
     assert code_tables[0].cell(0, 0).paragraphs[0].runs[0].font.name == "Consolas"
+
+
+def test_sql_schema_audit_and_deliverable_classification():
+    # 1. All-rounder deliverable detection across subjects
+    assert workflow._detect_deliverable_type("Create database FoodExpress.accdb using SQL DDL CREATE TABLE RESTAURANT") == "sql_database"
+    assert workflow._detect_deliverable_type("Implement a Kotlin Android Activity with XML layout for Login") == "programming_code"
+    assert workflow._detect_deliverable_type("Run A* Search and Greedy Best-First Search with admissible heuristic h(n)") == "math_algorithm"
+    assert workflow._detect_deliverable_type("Write a critical essay and literature review on globalization") == "essay_theory"
+
+    # 2. Shared FoodExpress.accdb schema extracted verbatim from shared_context
+    shared_schema = (
+        "Scenario: FoodExpress.accdb MS Access Database.\n"
+        "Table: RESTAURANT\n"
+        "Columns: Restaurant_ID, Restaurant_Name, City, Rating\n"
+        "Table: MENU_ITEM\n"
+        "Columns: Item_ID, Restaurant_ID, Item_Name, Price\n"
+    )
+    question = "Task 1: Write SQL DDL CREATE TABLE statements for RESTAURANT and MENU_ITEM with primary and foreign keys."
+    gt = verifier.compute_verified_ground_truth(question, shared_context=shared_schema)
+    assert "sql_schema" in gt["solvers"]
+    assert "Restaurant_ID" in gt["sql_schema"]["columns"]
+    assert "Menu_Item" not in gt["sql_schema"]["columns"]  # sanity check
+
+    # 3. Bad output: raw unfenced SQL + hallucinated column name RestaurantID instead of Restaurant_ID
+    bad_sql = (
+        "Here is a theoretical overview of databases.\n"
+        "CREATE TABLE RESTAURANT (RestaurantID INT PRIMARY KEY, Restaurant_Name VARCHAR(50));\n"
+    )
+    errs = verifier.audit_section_output(bad_sql, gt)
+    assert any("unfenced sql" in e.lower() for e in errs)
+    assert any("RestaurantID" in e and "Restaurant_ID" in e for e in errs)
+
+    # 4. Clean output: fenced ```sql with exact schema column names + output table
+    good_sql = (
+        "```sql\n"
+        "CREATE TABLE RESTAURANT (\n"
+        "    Restaurant_ID INTEGER PRIMARY KEY,\n"
+        "    Restaurant_Name TEXT(100) NOT NULL,\n"
+        "    City TEXT(50) NOT NULL,\n"
+        "    Rating DOUBLE CHECK (Rating >= 1 AND Rating <= 5)\n"
+        ");\n"
+        "```\n\n"
+        "| Restaurant_ID | Restaurant_Name | City | Rating |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 1 | Spice Route | Lahore | 4.5 |\n"
+    )
+    assert verifier.audit_section_output(good_sql, gt) == []
+
+
+def test_ai_critic_rating_and_self_improvement_loop(monkeypatch):
+    """When Round 1 generates theory instead of SQL queries, Critic scores <= 5.5 and loops until Round 2 returns query-first 9.6/10."""
+    shared_schema = (
+        "Database: FoodExpress.accdb (MS Access ANSI-92).\n"
+        "Table: RESTAURANT (Restaurant_ID, Restaurant_Name, City, Rating)\n"
+        "Table: MENU_ITEM (Item_ID, Restaurant_ID, Item_Name, Price)\n"
+    )
+    q_sql = "Question 1: Write SQL DDL queries to create RESTAURANT and MENU_ITEM tables and show sample datasheet output."
+    calls = {"gen": 0, "critic": 0}
+
+    def _fake_complete(system, prompt, json_mode=False, timeout=180, attachments=None):
+        if json_mode:
+            calls["critic"] += 1
+            if calls["gen"] == 1:
+                return json.dumps({
+                    "score": 4.8,
+                    "verdict": "needs_improvement",
+                    "matches_deliverable_type": False,
+                    "strengths": ["Mentions relational databases."],
+                    "issues": ["Wrote a theory essay instead of runnable fenced SQL DDL queries and output table."],
+                    "fix_instructions": "Lead immediately with fenced ```sql CREATE TABLE statements using Restaurant_ID and Item_ID plus a Markdown expected output table.",
+                })
+            return json.dumps({
+                "score": 9.6,
+                "verdict": "excellent",
+                "matches_deliverable_type": True,
+                "strengths": ["Runnable fenced SQL DDL with exact column names and expected output table."],
+                "issues": [],
+                "fix_instructions": "",
+            })
+
+        calls["gen"] += 1
+        assert "Restaurant_ID" in prompt  # Shared schema MUST be injected into every prompt!
+        if calls["gen"] == 1:
+            return "Relational databases organize data into tables using primary and foreign keys to enforce integrity."
+        # Round 2 receives Critic's deliverable mismatch feedback & fix instructions!
+        assert "DELIVERABLE FORMAT MISMATCH" in prompt
+        assert "Professor fix instructions:" in prompt
+        return (
+            "```sql\n"
+            "CREATE TABLE RESTAURANT (\n"
+            "    Restaurant_ID INTEGER PRIMARY KEY,\n"
+            "    Restaurant_Name TEXT(100) NOT NULL,\n"
+            "    City TEXT(50) NOT NULL,\n"
+            "    Rating DOUBLE\n"
+            ");\n"
+            "```\n\n"
+            "| Restaurant_ID | Restaurant_Name | City | Rating |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 1 | Spice Route | Lahore | 4.5 |\n"
+        )
+
+    monkeypatch.setattr(llm, "active_model_label", lambda: ("gemini", "gemini-3.8-flash"))
+    monkeypatch.setattr(llm, "complete", _fake_complete)
+
+    text, errs, critique = workflow._generate_verified_section_text(
+        "solve",
+        {"title": "DBMS Lab Assignment", "subject": "Database Management Systems"},
+        {"question_number": "1", "source_text": q_sql},
+        1,
+        humanize=False,
+        shared_context=shared_schema,
+        deliverable_type="sql_database",
+        q_deliverable="SQL DDL queries + expected datasheet output table",
+    )
+    assert calls["gen"] == 2
+    assert calls["critic"] == 2
+    assert errs == []
+    assert critique["score"] == 9.6
+    assert critique["matches_deliverable_type"] is True
+    assert critique["iterations"] == 2
+    assert "```sql" in text
+    assert "Restaurant_ID" in text
+
 

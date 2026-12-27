@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS assignment_sections (
     status TEXT NOT NULL DEFAULT 'pending',
     warnings_json TEXT NOT NULL DEFAULT '[]',
     error TEXT NOT NULL DEFAULT '',
+    ai_score REAL DEFAULT NULL,
+    ai_feedback_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
 );
 
@@ -116,6 +118,30 @@ CREATE TABLE IF NOT EXISTS user_settings (
     formatting_preferences_json TEXT NOT NULL DEFAULT '{}',
     default_humanize INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS student_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL,
+    student_name TEXT NOT NULL DEFAULT '',
+    student_id TEXT NOT NULL DEFAULT '',
+    institution TEXT NOT NULL DEFAULT '',
+    department TEXT NOT NULL DEFAULT '',
+    section TEXT NOT NULL DEFAULT '',
+    semester TEXT NOT NULL DEFAULT '',
+    logo_filename TEXT NOT NULL DEFAULT '',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS courses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    course_code TEXT NOT NULL DEFAULT '',
+    course_name TEXT NOT NULL,
+    instructor TEXT NOT NULL DEFAULT '',
+    citation_style TEXT NOT NULL DEFAULT 'APA',
+    created_at TEXT NOT NULL
 );
 """
 
@@ -167,6 +193,12 @@ def init() -> None:
         if not IS_VERCEL:
             c.execute("PRAGMA journal_mode = WAL")
         c.executescript(SCHEMA)
+        # Safe additive migration for existing SQLite databases
+        sec_cols = {r[1] for r in c.execute("PRAGMA table_info(assignment_sections)").fetchall()}
+        if "ai_score" not in sec_cols:
+            c.execute("ALTER TABLE assignment_sections ADD COLUMN ai_score REAL DEFAULT NULL")
+        if "ai_feedback_json" not in sec_cols:
+            c.execute("ALTER TABLE assignment_sections ADD COLUMN ai_feedback_json TEXT NOT NULL DEFAULT '{}'")
         c.execute(
             "INSERT INTO schema_meta(key, value) VALUES('version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -297,3 +329,180 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         ),
     )
     return get_public_settings()
+
+
+# ---------------------------------------------------------------------------
+# Multiple Student Profiles & Saved Courses
+# ---------------------------------------------------------------------------
+
+def list_profiles() -> list[dict[str, Any]]:
+    rows = q("SELECT * FROM student_profiles ORDER BY is_default DESC, id ASC")
+    # Auto-seed from existing default_student_details if profiles table is empty and user already filled details
+    if not rows:
+        cur = get_raw_settings().get("default_student_details") or {}
+        if any(str(cur.get(k) or "").strip() for k in ("student_name", "student_id", "institution", "section")):
+            label = " — ".join(p for p in (cur.get("student_name") or "Default Student", cur.get("section") or "") if p)
+            create_profile(
+                label=label,
+                student_name=cur.get("student_name") or "",
+                student_id=cur.get("student_id") or "",
+                institution=cur.get("institution") or "",
+                department=cur.get("department") or "",
+                section=cur.get("section") or "",
+                semester=cur.get("semester") or "",
+                logo_filename=cur.get("logo_filename") or "",
+                is_default=True,
+            )
+            rows = q("SELECT * FROM student_profiles ORDER BY is_default DESC, id ASC")
+    for r in rows:
+        r["is_default"] = bool(r["is_default"])
+    return rows
+
+
+def get_profile(pid: int) -> dict[str, Any] | None:
+    r = q("SELECT * FROM student_profiles WHERE id=?", (pid,), one=True)
+    if r:
+        r["is_default"] = bool(r["is_default"])
+    return r
+
+
+def get_default_profile() -> dict[str, Any] | None:
+    profs = list_profiles()
+    return profs[0] if profs else None
+
+
+def create_profile(
+    label: str,
+    student_name: str = "",
+    student_id: str = "",
+    institution: str = "",
+    department: str = "",
+    section: str = "",
+    semester: str = "",
+    logo_filename: str = "",
+    is_default: bool = False,
+) -> dict[str, Any]:
+    existing = q("SELECT COUNT(*) AS c FROM student_profiles", one=True)["c"]
+    make_def = bool(is_default or existing == 0)
+    if make_def:
+        run("UPDATE student_profiles SET is_default = 0")
+    ts = now()
+    new_id = run(
+        """INSERT INTO student_profiles(
+            label, student_name, student_id, institution, department,
+            section, semester, logo_filename, is_default, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            label.strip() or student_name.strip() or "Student Profile",
+            student_name.strip(),
+            student_id.strip(),
+            institution.strip(),
+            department.strip(),
+            section.strip(),
+            semester.strip(),
+            logo_filename.strip(),
+            1 if make_def else 0,
+            ts,
+            ts,
+        ),
+    )
+    if make_def:
+        _sync_default_profile_to_settings(new_id)
+    return get_profile(new_id)  # type: ignore
+
+
+def update_profile(pid: int, patch: dict[str, Any]) -> dict[str, Any] | None:
+    cur = get_profile(pid)
+    if not cur:
+        return None
+    fields = ("label", "student_name", "student_id", "institution", "department", "section", "semester", "logo_filename")
+    vals = {f: str(patch.get(f, cur[f]) or "").strip() for f in fields}
+    make_def = patch.get("is_default")
+    if make_def is True:
+        run("UPDATE student_profiles SET is_default = 0")
+    is_def_int = 1 if (make_def is True or (make_def is None and cur["is_default"])) else 0
+    run(
+        """UPDATE student_profiles SET
+            label=?, student_name=?, student_id=?, institution=?, department=?,
+            section=?, semester=?, logo_filename=?, is_default=?, updated_at=?
+           WHERE id=?""",
+        (
+            vals["label"] or vals["student_name"] or cur["label"],
+            vals["student_name"],
+            vals["student_id"],
+            vals["institution"],
+            vals["department"],
+            vals["section"],
+            vals["semester"],
+            vals["logo_filename"],
+            is_def_int,
+            now(),
+            pid,
+        ),
+    )
+    if is_def_int:
+        _sync_default_profile_to_settings(pid)
+    return get_profile(pid)
+
+
+def delete_profile(pid: int) -> bool:
+    cur = get_profile(pid)
+    if not cur:
+        return False
+    run("DELETE FROM student_profiles WHERE id=?", (pid,))
+    if cur["is_default"]:
+        nxt = q("SELECT id FROM student_profiles ORDER BY id ASC LIMIT 1", one=True)
+        if nxt:
+            run("UPDATE student_profiles SET is_default=1 WHERE id=?", (nxt["id"],))
+            _sync_default_profile_to_settings(nxt["id"])
+    return True
+
+
+def _sync_default_profile_to_settings(pid: int) -> None:
+    p = get_profile(pid)
+    if not p:
+        return
+    update_settings({
+        "default_student_details": {
+            "institution": p["institution"],
+            "department": p["department"],
+            "student_name": p["student_name"],
+            "student_id": p["student_id"],
+            "section": p["section"],
+            "semester": p["semester"],
+            "logo_filename": p["logo_filename"],
+        }
+    })
+
+
+def list_courses() -> list[dict[str, Any]]:
+    return q("SELECT * FROM courses ORDER BY id ASC")
+
+
+def create_course(course_code: str, course_name: str, instructor: str = "", citation_style: str = "APA") -> dict[str, Any]:
+    cid = run(
+        "INSERT INTO courses(course_code, course_name, instructor, citation_style, created_at) VALUES(?,?,?,?,?)",
+        (course_code.strip().upper(), course_name.strip(), instructor.strip(), citation_style.strip() or "APA", now()),
+    )
+    return q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
+
+
+def delete_course(cid: int) -> bool:
+    if not q("SELECT id FROM courses WHERE id=?", (cid,), one=True):
+        return False
+    run("DELETE FROM courses WHERE id=?", (cid,))
+    return True
+
+
+def match_saved_course(course_code: str = "", subject: str = "") -> dict[str, Any] | None:
+    """Match an extracted course code or subject name against saved courses."""
+    cc = (course_code or "").strip().upper().replace(" ", "").replace("-", "")
+    sub = (subject or "").strip().lower()
+    for c in list_courses():
+        saved_cc = (c["course_code"] or "").strip().upper().replace(" ", "").replace("-", "")
+        saved_name = (c["course_name"] or "").strip().lower()
+        if cc and saved_cc and cc == saved_cc:
+            return c
+        if sub and saved_name and (saved_name in sub or sub in saved_name):
+            return c
+    return None

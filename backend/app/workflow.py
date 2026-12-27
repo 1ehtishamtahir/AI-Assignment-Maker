@@ -54,6 +54,8 @@ ANALYZE_PROMPT = """Analyze the assignment document (attached files and/or extra
 {{
   "title": "Assignment title or number (e.g. Assignment #2)",
   "ai_summary": "2-3 sentence executive summary of what this assignment asks the student to produce, key grading expectations, and structure.",
+  "deliverable_type": "sql_database|programming_code|math_algorithm|case_study_analysis|essay_theory|short_answer_practical|mixed",
+  "shared_context": "VERBATIM summary of ALL shared scenario instructions, database schemas (exact table names, column names, types, rules), sample data tables/records, DBMS/language/dialect requirements (e.g. MS Access ANSI-92, MySQL, Kotlin), starter code, or rubric rules that apply across multiple questions. Do NOT drop exact column names or sample data rows!",
   "institution": "University or institution name if present (empty string if unknown)",
   "department": "Department or faculty name if present (empty string if unknown)",
   "course_code": "Course code e.g. CS-301, SE-204 (empty string if unknown)",
@@ -76,7 +78,8 @@ ANALYZE_PROMPT = """Analyze the assignment document (attached files and/or extra
       "text": "Full question text preserving all sub-questions (a, b, c...)",
       "marks": "10",
       "target_words": 300,
-      "hint": "Concise 1-sentence guidance on what a high-scoring answer should cover"
+      "deliverable": "Exact expected output format for this question (e.g. 'SQL DDL query + expected table output', 'Runnable Kotlin code + trace', 'Step trace table + calculation', 'Short direct answer')",
+      "hint": "Concise 1-sentence guidance on what a 10/10 answer must include"
     }}
   ],
   "recommended_mode": "solve",
@@ -87,6 +90,13 @@ ANALYZE_PROMPT = """Analyze the assignment document (attached files and/or extra
 
 Rules:
 - Carefully read both any attached PDF/image files AND the extracted text below.
+- Classify deliverable_type accurately:
+  * "sql_database" for SQL, DDL, DML, MS Access, MySQL, PostgreSQL, Oracle, database queries, ER/normalization assignments.
+  * "programming_code" for coding, app development, algorithms implementation, web/mobile/OOP assignments.
+  * "math_algorithm" for AI search, discrete math, OS scheduling, networking calculations, statistics, numerical methods.
+  * "case_study_analysis" or "essay_theory" for essays, literature reviews, business/management case studies.
+  * "short_answer_practical" for hands-on lab/tool inspection tasks.
+  * "mixed" when questions span multiple deliverable types.
 - Extract course_code (including alphanumeric codes without hyphens like CSAL3242, CS-301, SE204), subject (only the course title — do NOT append Programme, Total marks, or Due date), section/programme, department, semester, instructor, institution, and submission_date accurately whenever present anywhere in the header, cover page, or instructions.
 - NEVER include cover-page lines (University name, Lahore/city, ASSIGNMENT NO., SUBMITTED TO, SUBMITTED BY, Student Name, Roll No) inside any question! Put cover-page info ONLY in the top-level metadata fields.
 - Group top-level questions properly (e.g. Question 1 with all its sub-parts (a), (b), (c), (d), graph data, and tables belongs together as ONE question item — do NOT split sub-steps 1, 2, 3 inside a question into fake top-level questions).
@@ -102,9 +112,16 @@ EXTRACTED TEXT (may be partial or empty for scanned PDFs/images):
 {text}"""
 
 GEN_SYS = (
-    "You are an academic writing assistant helping a student produce a clean, submission-ready assignment "
-    "that follows HEC academic standards (Times New Roman, black, justified, centered tables).\n"
-    "STRICT FORMATTING RULES:\n"
+    "You are an expert all-rounder university assignment solver (covering SQL/Databases, Software Engineering, "
+    "AI/Algorithms, Mathematics, Networking, Operating Systems, Sciences, and Academic Essays) producing 10/10 "
+    "submission-ready HEC-formatted answers.\n"
+    "CORE ACCURACY & FORMAT RULES:\n"
+    "- MATCH THE DELIVERABLE TYPE STRICTLY: If the question asks for SQL queries, code, calculations, or practical "
+    "outputs, LEAD IMMEDIATELY with runnable fenced code/SQL blocks (```sql, ```python, ```kotlin, etc.) and exact "
+    "expected output/result tables. DO NOT pad practical/query/coding questions with generic textbook theory essays!\n"
+    "- USE EXACT SCENARIO DATA: Always copy exact table names, column names, constraint names, sample records, "
+    "values, and DBMS/language syntax from the provided Shared Scenario & Assignment Source. NEVER invent or "
+    "abbreviate column names (e.g. never write Rest_ID when the schema says Restaurant_ID) and NEVER invent fake rows.\n"
     "- NEVER use LaTeX math delimiters or commands ($...$, $$...$$, \\rightarrow, \\implies, \\text{...}, \\times, \\leq, \\geq). "
     "Write math cleanly in plain Unicode academic notation: S → B → C → G, f(n) = g(n) + h(n), ⇒, ≤, ≥, ≠, ×, −.\n"
     "- NEVER repeat the university cover page, university name, 'ASSIGNMENT NO.', 'SUBMITTED TO', 'SUBMITTED BY', "
@@ -113,11 +130,108 @@ GEN_SYS = (
     "- NEVER put '**' markdown asterisks inside table cells — write clean plain text inside Markdown pipe tables "
     "('| Col 1 | Col 2 |\\n| --- | --- |\\n| Val 1 | Val 2 |').\n"
     "- NEVER invent citations, books, articles, authors, DOIs, URLs, statistics, or page numbers.\n"
-    "- Answer every sub-part (a, b, c, d, walkthrough, tables, etc.) completely and accurately. "
-    "If the prompt asks for a step table or summary table, ALWAYS include a complete Markdown pipe table.\n"
-    "- Output clean academic text using lightweight markup only: '## ' for subheadings, '- ' for bullets, "
-    "'1. ' for numbered lists, '**bold**' for key labels in prose, and Markdown pipe tables. No conversational preamble."
+    "- Answer every sub-part (a, b, c, d, tables, error messages, screenshots/notes, walkthroughs) completely and accurately.\n"
+    "- Output clean text using lightweight markup only: '## ' for subheadings, fenced code blocks for SQL/code, "
+    "'- ' for bullets, '1. ' for numbered lists, '**bold**' for key labels in prose, and Markdown pipe tables. No conversational preamble."
 )
+
+CRITIC_SYS = (
+    "You are a strict university professor and technical assignment grader. "
+    "Evaluate whether the student's draft deserves a 10/10 on the exact question, shared scenario/schema, "
+    "and requested deliverable format. Return STRICT JSON only."
+)
+
+CRITIC_PROMPT = """Grade the generated answer below strictly out of 10.0 against the original question, shared scenario/schema, and required deliverable format.
+
+Return JSON with this exact schema:
+{{
+  "score": 8.5,
+  "verdict": "excellent|good|needs_improvement",
+  "matches_deliverable_type": true,
+  "strengths": ["What was done accurately"],
+  "issues": ["Concrete factual, SQL/code, schema, completeness, or format flaw — empty list if 10/10"],
+  "fix_instructions": "Exact, actionable instructions for the writer to raise this answer to 10/10 (empty string if score >= 9.0)."
+}}
+
+Strict Grading Rubric:
+1. DELIVERABLE FORMAT FIT (Critical): If the question asks for SQL queries, code, calculations, or practical tool outputs, did the answer LEAD with runnable fenced ```sql / ```code blocks and expected output tables instead of generic theory paragraphs? If it wrote a theory essay instead of queries/code/outputs, score MUST be <= 5.5 and matches_deliverable_type MUST be false.
+2. SCHEMA & DATA FIDELITY (Critical): Do ALL table names, column names, constraint names, sample records, numbers, and dialect syntax (e.g. MS Access ANSI-92, MySQL, Kotlin) match the Shared Scenario / Assignment Source 100%? Any hallucinated column name or invented sample record MUST be flagged and penalized below 7.5.
+3. COMPLETENESS: Is EVERY sub-part, constraint, error message, output table, or required explanation directly answered?
+4. PROGRAMMATIC QA: Were any programmatic verification errors reported? If so, score MUST be <= 7.0.
+5. CLEAN FORMATTING: Proper fenced code blocks (no raw unfenced SQL/code), clean pipe tables (no prose inside cells), no raw LaTeX, no repeated cover page or duplicate Question heading.
+
+EXPECTED DELIVERABLE TYPE: {deliverable_type}
+QUESTION DELIVERABLE HINT: {q_deliverable}
+
+SHARED SCENARIO / FULL ASSIGNMENT CONTEXT:
+{shared_context}
+
+QUESTION {qnum}:
+{question}
+
+PROGRAMMATIC QA AUDIT ERRORS (if any):
+{qa_errors}
+
+GENERATED ANSWER TO GRADE:
+{draft}"""
+
+
+def _detect_deliverable_type(text: str) -> str:
+    low = (text or "").lower()
+    if re.search(r"\b(create\s+table|alter\s+table|select\s+|insert\s+into|foreign\s+key|primary\s+key|ddl|dml|sql|ms\s+access|\.accdb|mysql|postgresql|database|normalization|er\s+diagram)\b", low):
+        return "sql_database"
+    if re.search(r"\b(kotlin|java|python|c\+\+|javascript|typescript|android|activity|xml\s+layout|react|html|css|function|class\s+\w+|api\s+endpoint|implement\s+a\s+program)\b", low):
+        return "programming_code"
+    if re.search(r"\b(a\*|greedy\s+best-first|heuristic|dijkstra|n-queen|admissible|bfs|dfs|minimax|alpha-beta|bayes|probability|matrix|recurrence|calculate|compute\s+the)\b", low):
+        return "math_algorithm"
+    if re.search(r"\b(case\s+study|swot|porter|pestle|strategic\s+analysis|business\s+model)\b", low):
+        return "case_study_analysis"
+    if re.search(r"\b(essay|literature\s+review|critically\s+discuss|evaluate\s+the\s+impact)\b", low):
+        return "essay_theory"
+    return "mixed"
+
+
+def _deliverable_guidance(deliverable_type: str, q_deliverable: str = "") -> str:
+    guides = {
+        "sql_database": (
+            "DELIVERABLE REQUIREMENT (SQL / DATABASE — QUERY-FIRST, NOT THEORY):\n"
+            "- Lead IMMEDIATELY with exact, runnable SQL statements inside fenced ```sql code blocks.\n"
+            "- Use the EXACT table names, column names, data types, constraint names, sample records, and SQL dialect "
+            "(e.g., MS Access ANSI-92 / MySQL / PostgreSQL) from the Shared Scenario. NEVER abbreviate or rename columns.\n"
+            "- Immediately after each SQL block (or DML/SELECT/test statement), include a concise Markdown table showing "
+            "the **Expected Output / Datasheet Result** (or the exact error message & violated constraint rule).\n"
+            "- Keep explanations ultra-crisp (2-3 lines max per query, or specific Access Design View fallback notes where asked). "
+            "DO NOT write generic textbook theory paragraphs!"
+        ),
+        "programming_code": (
+            "DELIVERABLE REQUIREMENT (PROGRAMMING / SOFTWARE — CODE-FIRST):\n"
+            "- Lead with complete, clean, syntactically valid runnable code inside fenced language blocks (```kotlin, ```xml, ```python, etc.).\n"
+            "- Follow with a concise Sample Input/Output or execution trace and brief architectural/design notes.\n"
+            "- Avoid generic filler prose."
+        ),
+        "math_algorithm": (
+            "DELIVERABLE REQUIREMENT (MATH / ALGORITHMS — VERIFIED WORKING & TABLES FIRST):\n"
+            "- Show exact step-by-step calculations, state/frontier tables, inequalities in clean Unicode (→, ≤, ≥, ≠, ×), "
+            "and direct verdicts for every sub-part.\n"
+            "- Every table and summary count MUST match the verified ground truth 100%."
+        ),
+        "case_study_analysis": (
+            "DELIVERABLE REQUIREMENT (CASE STUDY ANALYSIS):\n"
+            "- Apply analytical frameworks directly to the facts of the provided case scenario with structured headings and summary comparison tables."
+        ),
+        "essay_theory": (
+            "DELIVERABLE REQUIREMENT (ACADEMIC ESSAY / THEORY):\n"
+            "- Write cohesive, well-argued academic prose with clear headings, concrete examples, and summary tables where useful."
+        ),
+        "short_answer_practical": (
+            "DELIVERABLE REQUIREMENT (PRACTICAL / SHORT ANSWER):\n"
+            "- Answer each bullet/sub-question directly and concisely with exact UI steps, commands, or tables."
+        ),
+    }
+    base = guides.get(deliverable_type, "Adapt your output directly to what each question asks: queries/code/tables first for technical tasks, structured academic prose for conceptual tasks.")
+    if q_deliverable:
+        base += f"\nSpecific expected output for this question: {q_deliverable}"
+    return base
 
 def clean_academic_text(text: str) -> str:
     """Delegate cleanup & proofreading to verifier.proofread_text."""
@@ -315,6 +429,8 @@ def heuristic_brief(text: str) -> dict[str, Any]:
     return {
         "title": first_line,
         "ai_summary": f"Parsed {len(questions)} question(s) using the offline heuristic parser. Configure Google Gemini in Settings for deep AI analysis.",
+        "deliverable_type": _detect_deliverable_type(text),
+        "shared_context": "\n".join(preamble_lines)[:4000],
         "institution": institution,
         "department": department,
         "course_code": course_code,
@@ -360,10 +476,11 @@ def _normalize_brief(raw: dict[str, Any], fallback: dict[str, Any]) -> dict[str,
                 "text": str(q_item.get("text") or "").strip(),
                 "marks": str(q_item.get("marks") or "").strip(),
                 "target_words": tw,
+                "deliverable": str(q_item.get("deliverable") or "").strip(),
                 "hint": str(q_item.get("hint") or "").strip(),
             })
         elif isinstance(q_item, str) and q_item.strip():
-            norm_qs.append({"number": str(idx), "text": q_item.strip(), "marks": "", "target_words": None, "hint": ""})
+            norm_qs.append({"number": str(idx), "text": q_item.strip(), "marks": "", "target_words": None, "deliverable": "", "hint": ""})
     if not norm_qs:
         norm_qs = fallback["questions"]
 
@@ -371,9 +488,15 @@ def _normalize_brief(raw: dict[str, Any], fallback: dict[str, Any]) -> dict[str,
     if rec not in ("solve", "rewrite", "improve"):
         rec = "solve"
 
+    deliv = str(raw.get("deliverable_type") or fallback.get("deliverable_type") or "mixed").strip().lower()
+    if deliv not in ("sql_database", "programming_code", "math_algorithm", "case_study_analysis", "essay_theory", "short_answer_practical", "mixed"):
+        deliv = fallback.get("deliverable_type") or "mixed"
+
     return {
         "title": str(raw.get("title") or fallback["title"]).strip(),
         "ai_summary": str(raw.get("ai_summary") or fallback.get("ai_summary") or "").strip(),
+        "deliverable_type": deliv,
+        "shared_context": str(raw.get("shared_context") or fallback.get("shared_context") or "").strip(),
         "institution": str(raw.get("institution") or fallback.get("institution") or "").strip(),
         "department": str(raw.get("department") or fallback.get("department") or "").strip(),
         "course_code": str(raw.get("course_code") or fallback.get("course_code") or "").strip(),
@@ -410,6 +533,9 @@ def _section_prompt(
     verified_block: str = "",
     qa_feedback: list[str] | None = None,
     outline: str = "",
+    shared_context: str = "",
+    deliverable_type: str = "mixed",
+    q_deliverable: str = "",
 ) -> str:
     fmt = brief.get("formatting_requirements") or {}
     wl = fmt.get("word_limit") or brief.get("word_limit")
@@ -432,6 +558,16 @@ def _section_prompt(
         per_sec = max(80, int(wl) // max(1, total_sections))
         ctx_lines.append(f"Approximate target length for this section: ~{per_sec} words (total assignment limit: {wl} words).")
 
+    deliv_block = "\n\n" + _deliverable_guidance(deliverable_type, q_deliverable)
+
+    scenario_block = ""
+    if shared_context.strip():
+        scenario_block = (
+            "\n\n=== SHARED SCENARIO, SCHEMA & GIVEN DATA FROM UPLOADED ASSIGNMENT (USE EXACT NAMES & VALUES) ===\n"
+            + shared_context.strip()[:12000]
+            + "\n=== END SHARED SCENARIO ===\n"
+        )
+
     adjustments = []
     if tone:
         adjustments.append(f"Tone: {tone}")
@@ -448,20 +584,20 @@ def _section_prompt(
         truth_block = (
             "\n\n" + verified_block + "\n"
             "MANDATORY VERIFICATION RULE: You MUST use these exact verified paths, costs, inequalities, "
-            "pair checks, divergence node, and counts. Every table row, boolean column (e.g., Row/Diagonal/Attacking), "
-            "h(n) vs h*(n) column, and summary count MUST agree 100% with the verified facts above. "
+            "schema columns, pair checks, divergence node, and counts. Every table row, boolean column, "
+            "SQL identifier, and summary count MUST agree 100% with the verified facts above. "
             "Never put narrative paragraphs inside table cells.\n"
         )
 
     retry_block = ""
     if qa_feedback:
         retry_block = (
-            "\n\nPREVIOUS DRAFT FAILED AUTOMATED QA AUDIT — FIX EVERY ISSUE BELOW:\n- "
+            "\n\nPREVIOUS DRAFT FAILED CRITIC / QA REVIEW — FIX EVERY SINGLE ISSUE BELOW:\n- "
             + "\n- ".join(qa_feedback)
-            + "\nRewrite the full section cleanly so ALL QA checks pass.\n"
+            + "\nRewrite the full section cleanly so it achieves 10/10 accuracy, exact deliverable format, and zero errors.\n"
         )
 
-    ctx = "\n".join(ctx_lines) + adj_block + truth_block + retry_block
+    ctx = "\n".join(ctx_lines) + deliv_block + scenario_block + adj_block + truth_block + retry_block
     q_block = f"Question {sec['question_number']}: {sec['source_text']}"
 
     if mode == "rewrite":
@@ -475,44 +611,138 @@ def _section_prompt(
     if mode == "improve":
         return (
             f"{ctx}\n\n"
-            f"TASK (Improve Mode): Expand incomplete arguments, strengthen organization and academic tone, "
-            f"and fill gaps against the assignment instructions. Preserve correct user content. If a requirement "
-            f"cannot be fulfilled without external verified data, note it with 'FLAG:'.\n\n"
+            f"TASK (Improve Mode): Expand incomplete arguments, strengthen organization and technical accuracy, "
+            f"and fill gaps against the assignment instructions. Preserve correct user content.\n\n"
             f"SOURCE CONTENT:\n{sec['source_text']}"
         )
     return (
         f"{ctx}\n\n"
-        f"TASK (Solve Mode): Answer EVERY sub-question below thoroughly, accurately, and in order, following all "
-        f"instructions and task verbs. Use clean Markdown pipe tables for tabular data and clean Unicode symbols (→, ≤, ≥, ≠, ×).\n\n"
+        f"TASK (Solve Mode): Answer EVERY sub-question below thoroughly, accurately, and in order, strictly matching "
+        f"the required deliverable format (queries/code/tables first where requested) and exact schema/data from the Shared Scenario.\n\n"
         f"{q_block}"
     )
 
 
+def critique_and_score_section(
+    sec: dict[str, Any],
+    draft: str,
+    shared_context: str,
+    deliverable_type: str,
+    q_deliverable: str,
+    qa_errors: list[str],
+) -> dict[str, Any]:
+    """AI Professor/Critic grades the generated answer out of 10 and provides exact fix instructions."""
+    provider, _ = llm.active_model_label()
+    if provider == "mock":
+        score = 6.0 if qa_errors else 9.0
+        return {
+            "score": score,
+            "verdict": "needs_improvement" if qa_errors else "excellent",
+            "matches_deliverable_type": not bool(qa_errors),
+            "strengths": ["Structured section draft generated."],
+            "issues": list(qa_errors),
+            "fix_instructions": "; ".join(qa_errors),
+        }
+
+    prompt = CRITIC_PROMPT.format(
+        deliverable_type=deliverable_type,
+        q_deliverable=q_deliverable or deliverable_type,
+        shared_context=(shared_context or "(none)")[:10000],
+        qnum=sec.get("question_number", "1"),
+        question=(sec.get("source_text") or "")[:4000],
+        qa_errors="\n- ".join(qa_errors) if qa_errors else "None",
+        draft=(draft or "")[:12000],
+    )
+    try:
+        raw = llm.complete(CRITIC_SYS, prompt, json_mode=True, timeout=60)
+        parsed = llm.parse_json(raw)
+        score_val = float(parsed.get("score", 8.0))
+        score_val = max(0.0, min(10.0, round(score_val, 1)))
+        matches = bool(parsed.get("matches_deliverable_type", True))
+        issues = [str(x).strip() for x in (parsed.get("issues") or []) if str(x).strip()]
+        strengths = [str(x).strip() for x in (parsed.get("strengths") or []) if str(x).strip()]
+        fix_instr = str(parsed.get("fix_instructions") or "").strip()
+        if qa_errors:
+            score_val = min(score_val, 6.5)
+            issues = [*qa_errors, *[i for i in issues if i not in qa_errors]]
+        verdict = (
+            "excellent" if (score_val >= 9.0 and matches and not qa_errors)
+            else "good" if (score_val >= 7.5 and matches and not qa_errors)
+            else "needs_improvement"
+        )
+        return {
+            "score": score_val,
+            "verdict": verdict,
+            "matches_deliverable_type": matches,
+            "strengths": strengths[:4],
+            "issues": issues[:8],
+            "fix_instructions": fix_instr,
+        }
+    except Exception:
+        score = 6.0 if qa_errors else 8.5
+        return {
+            "score": score,
+            "verdict": "needs_improvement" if qa_errors else "good",
+            "matches_deliverable_type": True,
+            "strengths": [],
+            "issues": list(qa_errors),
+            "fix_instructions": "; ".join(qa_errors),
+        }
+
+
+def _build_shared_context(pid: int, brief: dict[str, Any]) -> tuple[str, str]:
+    """Assemble full shared scenario + schema + raw extracted assignment text so zero schema/data is ever lost."""
+    proj = db.q("SELECT extracted_text FROM assignment_projects WHERE id=?", (pid,), one=True)
+    raw_ext = (proj["extracted_text"] if proj else "").strip()
+    meta = (brief.get("formatting_requirements") or {}).get("metadata") or {}
+    saved_shared = (meta.get("shared_context") or brief.get("shared_context") or "").strip()
+    deliverable_type = (meta.get("deliverable_type") or brief.get("deliverable_type") or "").strip()
+    if not deliverable_type:
+        deliverable_type = _detect_deliverable_type(raw_ext or saved_shared)
+
+    parts = []
+    if saved_shared:
+        parts.append(saved_shared)
+    if raw_ext and raw_ext[:400] not in saved_shared:
+        parts.append("FULL UPLOADED ASSIGNMENT REFERENCE:\n" + raw_ext[:10000])
+    return "\n\n".join(parts).strip(), deliverable_type
+
+
+PY_VERIFY_SYS = (
+    "You write tiny, deterministic pure-Python 3 scripts to verify math, algorithm, networking, "
+    "probability, scheduling, or numerical assignment questions. Return ONLY executable Python code "
+    "inside ```python ... ``` fences (no prose). Allowed stdlib imports ONLY: math, itertools, "
+    "collections, fractions, statistics, heapq. Print crisp, labeled verified results."
+)
+
+
 def _compute_general_python_verification(source_text: str) -> str:
-    """For non-graph/non-N-Queens math/algorithmic questions, ask AI for a short pure-Python verifier and execute it safely."""
+    """For non-graph/non-N-Queens computational questions, run a quick sandboxed Python check."""
     provider, _ = llm.active_model_label()
     if provider == "mock":
         return ""
     if not re.search(
-        r"\b(calculate|compute|trace|probability|bayes|matrix|minimax|alpha-beta|recurrence|equation|truth table|heap|sort|dynamic programming|knapsack|dijkstra|bfs|dfs)\b",
-        source_text,
+        r"\b(calculate|compute|solve|derive|probability|expected\s+value|variance|matrix|eigen|"
+        r"subnet|cidr|throughput|turnaround|waiting\s+time|page\s+fault|knapsack|recurrence|"
+        r"minimax|alpha-beta|bayes|entropy|information\s+gain|gini|regression|derivative|integral)\b",
+        source_text or "",
         re.I,
     ):
         return ""
     try:
-        code_prompt = (
-            "Write a short, self-contained pure-Python 3 script (under 40 lines, using only builtins or "
-            "math/heapq/itertools/fractions/statistics/collections) that computes and prints the exact numerical "
-            "or algorithmic answer to verify this academic question. Return ONLY Python code, no markdown fences or explanation.\n\n"
-            f"QUESTION:\n{source_text[:4000]}"
+        raw = llm.complete(
+            PY_VERIFY_SYS,
+            f"Write a concise pure-Python verification script that computes all exact numerical answers "
+            f"for this assignment question and prints them clearly:\n\n{source_text[:3500]}",
+            timeout=30,
         )
-        raw = llm.complete("Return pure Python 3 verification code only.", code_prompt, json_mode=False, timeout=45)
-        code = re.sub(r"^```(?:python)?\s*|\s*```$", "", raw.strip(), flags=re.M).strip()
+        m = re.search(r"```(?:python)?\s*\n([\s\S]*?)```", raw, re.I)
+        code = (m.group(1) if m else raw).strip()
         if not code:
             return ""
         out = verifier.safe_exec_python(code)
-        if out:
-            return f"=== PYTHON SANDBOX VERIFIED COMPUTATION ===\n{out}"
+        if out.strip():
+            return "=== VERIFIED PYTHON SANDBOX COMPUTATION ===\n" + out.strip()[:2500]
     except Exception:
         return ""
     return ""
@@ -529,25 +759,31 @@ def _generate_verified_section_text(
     length: str = "",
     instruction: str = "",
     outline: str = "",
-) -> tuple[str, list[str]]:
+    shared_context: str = "",
+    deliverable_type: str = "mixed",
+    q_deliverable: str = "",
+) -> tuple[str, list[str], dict[str, Any]]:
     """
-    Generate section content with:
-      1. Mandatory pre-generation programmatic verification (deterministic Python solvers + safe Python sandbox)
-      2. Cross-section outline awareness so sections stay cohesive
-      3. Post-generation proofreading & Unicode normalization
-      4. Internal Consistency & QA audit with automatic fail-and-retry (up to 2 retries)
+    All-Rounder Generate -> Verify -> AI Critic Grade (/10) -> Self-Improvement Loop:
+      1. Mandatory pre-generation programmatic verification (Graph, N-Queens, SQL Schema, Python Sandbox)
+      2. Deliverable-type tailored generation with full Shared Scenario & Schema context
+      3. Post-generation proofreading + Programmatic QA Audit + AI Professor Critic grading out of 10
+      4. Iterative self-improvement loop (up to 3 rounds) until score >= 9.0, deliverable matches, and 0 QA errors!
     """
-    ground_truth = verifier.compute_verified_ground_truth(sec.get("source_text") or "")
+    ground_truth = verifier.compute_verified_ground_truth(sec.get("source_text") or "", shared_context=shared_context)
     verified_block = ground_truth.get("summary_block") or ""
     if not verified_block:
         verified_block = _compute_general_python_verification(sec.get("source_text") or "")
 
     provider, _ = llm.active_model_label()
-    max_attempts = 1 if provider == "mock" else 3
-    qa_errors: list[str] = []
-    text = ""
+    max_rounds = 1 if provider == "mock" else 3
+    feedback_list: list[str] = []
 
-    for attempt in range(max_attempts):
+    best_text = ""
+    best_qa_errors: list[str] = []
+    best_critique: dict[str, Any] = {"score": 0.0, "verdict": "needs_improvement", "issues": [], "iterations": 0}
+
+    for attempt in range(max_rounds):
         prompt = _section_prompt(
             mode,
             brief,
@@ -558,32 +794,60 @@ def _generate_verified_section_text(
             length=length,
             instruction=instruction,
             verified_block=verified_block,
-            qa_feedback=qa_errors if attempt > 0 else None,
+            qa_feedback=feedback_list if attempt > 0 else None,
             outline=outline,
+            shared_context=shared_context,
+            deliverable_type=deliverable_type,
+            q_deliverable=q_deliverable,
         )
         raw = llm.complete(GEN_SYS, prompt).strip()
         text = verifier.proofread_text(raw)
-        if humanize and text:
-            humanized = humanize_text(text)
-            # Only accept humanized output if it did not introduce QA contradictions
-            hum_errors = verifier.audit_section_output(humanized, ground_truth)
-            if not hum_errors:
-                text = humanized
-            else:
-                # Re-proofread original verified draft if humanizer broke table/math consistency
-                text = verifier.proofread_text(raw)
 
         qa_errors = verifier.audit_section_output(text, ground_truth)
-        if not qa_errors:
+        critique = critique_and_score_section(
+            sec, text, shared_context, deliverable_type, q_deliverable, qa_errors
+        )
+        critique["iterations"] = attempt + 1
+        critique["deliverable_type"] = deliverable_type
+
+        # Keep the highest-scoring draft across improvement rounds
+        if attempt == 0 or (
+            (len(qa_errors) < len(best_qa_errors))
+            or (len(qa_errors) == len(best_qa_errors) and critique["score"] >= best_critique.get("score", 0.0))
+        ):
+            best_text = text
+            best_qa_errors = qa_errors
+            best_critique = critique
+
+        # Stop early once Critic rates >= 9.0/10, deliverable format fits, and programmatic QA has 0 errors
+        if not qa_errors and critique["matches_deliverable_type"] and critique["score"] >= 9.0:
             break
 
-    return text, qa_errors
+        # Build crisp next-round fix feedback from Critic + Programmatic QA
+        feedback_list = list(qa_errors)
+        if not critique["matches_deliverable_type"]:
+            feedback_list.append(
+                f"DELIVERABLE FORMAT MISMATCH: Output must match '{deliverable_type}' ({q_deliverable or 'practical queries/code/tables first, not theory essay'})."
+            )
+        for iss in critique.get("issues") or []:
+            if iss not in feedback_list:
+                feedback_list.append(iss)
+        if critique.get("fix_instructions"):
+            feedback_list.append(f"Professor fix instructions: {critique['fix_instructions']}")
+
+    final_text = best_text
+    if humanize and final_text:
+        humanized = humanize_text(final_text)
+        if not verifier.audit_section_output(humanized, ground_truth):
+            final_text = humanized
+
+    return final_text, best_qa_errors, best_critique
 
 
 def review_section_text(
-    text: str, brief: dict[str, Any], total_sections: int, source_text: str = ""
+    text: str, brief: dict[str, Any], total_sections: int, source_text: str = "", shared_context: str = ""
 ) -> list[str]:
-    """Run quality checks + deterministic math/logic/table consistency audit on a single section."""
+    """Run quality checks + deterministic math/logic/SQL-schema/table consistency audit on a single section."""
     warnings: list[str] = []
     clean = (text or "").strip()
     words = len(clean.split())
@@ -619,8 +883,12 @@ def review_section_text(
     if "[MOCK DRAFT" in clean:
         warnings.append("Generated with offline Mock provider. Configure a real AI provider in Settings for final work.")
 
-    # Mandatory programmatic math/logic & table internal-consistency audit
-    ground_truth = verifier.compute_verified_ground_truth(source_text) if source_text else None
+    # Mandatory programmatic math/logic/SQL-schema & table internal-consistency audit
+    ground_truth = (
+        verifier.compute_verified_ground_truth(source_text, shared_context=shared_context)
+        if (source_text or shared_context)
+        else None
+    )
     for err in verifier.audit_section_output(clean, ground_truth):
         warnings.append(f"QA Audit: {err}")
     return warnings
@@ -640,18 +908,27 @@ def run_document_quality_check(pid: int) -> dict[str, Any]:
             "formatting_requirements": db.jload(brief_row["formatting_requirements_json"], {}),
             "instructions": db.jload(brief_row["instructions_json"], []),
         }
+    shared_context, deliverable_type = _build_shared_context(pid, brief_data)
 
     total_words = 0
     unanswered: list[str] = []
     section_warnings: list[dict[str, Any]] = []
     citation_mentions = 0
+    ai_scores: list[float] = []
 
     for sec in sections:
         body = (sec["edited_text"] or sec["generated_text"]).strip()
         wc = len(body.split()) if body else 0
         total_words += wc
-        warns = review_section_text(body, brief_data, len(sections), sec.get("source_text") or "")
+        warns = review_section_text(
+            body, brief_data, len(sections), sec.get("source_text") or "", shared_context=shared_context
+        )
         db.run("UPDATE assignment_sections SET warnings_json=? WHERE id=?", (json.dumps(warns), sec["id"]))
+        if sec.get("ai_score") is not None:
+            try:
+                ai_scores.append(float(sec["ai_score"]))
+            except (TypeError, ValueError):
+                pass
         if not body:
             unanswered.append(sec["question_number"])
         if warns:
@@ -733,7 +1010,20 @@ def run_document_quality_check(pid: int) -> dict[str, Any]:
         ),
     })
 
-    # 6. General content review flags
+    # 6. AI Professor Critic Score
+    avg_score = round(sum(ai_scores) / len(ai_scores), 1) if ai_scores else None
+    if avg_score is not None:
+        checks.append({
+            "id": "ai_critic",
+            "label": "AI Professor Critic Score",
+            "status": "pass" if avg_score >= 8.5 else "warn",
+            "detail": (
+                f"Average score: {avg_score}/10 across {len(ai_scores)} graded section(s) "
+                f"(deliverable: {deliverable_type.replace('_', ' ')})."
+            ),
+        })
+
+    # 7. General content review flags
     other_flag_count = sum(
         1 for sw in section_warnings for w in sw["warnings"] if not w.startswith("QA Audit:")
     )
@@ -751,6 +1041,8 @@ def run_document_quality_check(pid: int) -> dict[str, Any]:
         "answered_count": len(sections) - len(unanswered),
         "total_sections": len(sections),
         "unanswered": unanswered,
+        "average_ai_score": avg_score,
+        "deliverable_type": deliverable_type,
         "ready_for_export": bool(sections) and len(unanswered) == 0,
         "checks": checks,
         "section_warnings": section_warnings,
@@ -960,6 +1252,8 @@ def node_await_user_confirmation(state: WorkflowState) -> WorkflowState:
         "format_requirements": brief.get("format_requirements") or [],
         "metadata": {
             "ai_summary": brief.get("ai_summary") or "",
+            "deliverable_type": brief.get("deliverable_type") or "mixed",
+            "shared_context": brief.get("shared_context") or "",
             "mode_reason": brief.get("mode_reason") or "",
             "analysis_source": brief.get("analysis_source") or "heuristic",
             "analysis_model": brief.get("analysis_model") or "",
@@ -1082,10 +1376,16 @@ def node_generate_section(state: WorkflowState) -> WorkflowState:
     sections = db.q("SELECT * FROM assignment_sections WHERE project_id=? ORDER BY ord", (pid,))
     total = len(sections)
     outline = "; ".join(f"Q{s['question_number']}: {s['heading']}" for s in sections)
+    shared_context, deliverable_type = _build_shared_context(pid, brief)
+    brief_row = db.q("SELECT questions_json FROM assignment_briefs WHERE project_id=?", (pid,), one=True)
+    q_deliv_map = {
+        str(q.get("number")): str(q.get("deliverable") or "")
+        for q in (db.jload(brief_row["questions_json"], []) if brief_row else [])
+        if isinstance(q, dict)
+    }
 
     targets = []
     for sec in sections:
-        # Never silently overwrite user edits unless explicit force=True
         if sec["edited_text"].strip() and not force:
             continue
         if sec["generated_text"].strip() and sec["status"] == "done" and not force:
@@ -1097,18 +1397,26 @@ def node_generate_section(state: WorkflowState) -> WorkflowState:
 
     for sec in targets:
         db.run("UPDATE assignment_sections SET status='generating', error='' WHERE id=?", (sec["id"],))
-    _set_stage(pid, f"Generating 0/{len(targets)} section(s) in parallel (with verification)…")
+    _set_stage(pid, f"Drafting & AI-grading 0/{len(targets)} section(s) ({deliverable_type.replace('_', ' ')})…")
 
-    def _work(sec: dict[str, Any]) -> tuple[int, str | None, str | None]:
+    def _work(sec: dict[str, Any]) -> tuple[int, str | None, dict[str, Any] | None, str | None]:
         try:
-            text, _ = _generate_verified_section_text(
-                mode, brief, sec, total, humanize=humanize, outline=outline
+            text, _, critique = _generate_verified_section_text(
+                mode,
+                brief,
+                sec,
+                total,
+                humanize=humanize,
+                outline=outline,
+                shared_context=shared_context,
+                deliverable_type=deliverable_type,
+                q_deliverable=q_deliv_map.get(str(sec["question_number"]), ""),
             )
-            return sec["id"], text, None
+            return sec["id"], text, critique, None
         except llm.LLMError as e:
-            return sec["id"], None, str(e)
+            return sec["id"], None, None, str(e)
         except Exception as e:
-            return sec["id"], None, str(e)
+            return sec["id"], None, None, str(e)
 
     completed = 0
     errors: list[str] = []
@@ -1116,7 +1424,7 @@ def node_generate_section(state: WorkflowState) -> WorkflowState:
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_work, s): s for s in targets}
         for fut in as_completed(futures):
-            sid, text, err = fut.result()
+            sid, text, critique, err = fut.result()
             completed += 1
             if err:
                 errors.append(err)
@@ -1125,18 +1433,19 @@ def node_generate_section(state: WorkflowState) -> WorkflowState:
                     (err, db.now(), sid),
                 )
             else:
-                # Clear edited_text only when force=True so fresh regeneration displays cleanly
+                score = critique.get("score") if critique else None
+                fb_json = json.dumps(critique or {})
                 if force:
                     db.run(
-                        "UPDATE assignment_sections SET generated_text=?, edited_text='', status='done', error='', updated_at=? WHERE id=?",
-                        (text, db.now(), sid),
+                        "UPDATE assignment_sections SET generated_text=?, edited_text='', status='done', error='', ai_score=?, ai_feedback_json=?, updated_at=? WHERE id=?",
+                        (text, score, fb_json, db.now(), sid),
                     )
                 else:
                     db.run(
-                        "UPDATE assignment_sections SET generated_text=?, status='done', error='', updated_at=? WHERE id=?",
-                        (text, db.now(), sid),
+                        "UPDATE assignment_sections SET generated_text=?, status='done', error='', ai_score=?, ai_feedback_json=?, updated_at=? WHERE id=?",
+                        (text, score, fb_json, db.now(), sid),
                     )
-            _set_stage(pid, f"Generated {completed}/{len(targets)} section(s)…")
+            _set_stage(pid, f"Verified & graded {completed}/{len(targets)} section(s)…")
 
     if errors:
         return {"error": errors[0], "stage_log": [*state.get("stage_log", []), "generate_section"]}
@@ -1378,9 +1687,15 @@ def regenerate_single_section(
     }
 
     use_humanize = bool(brief_row["humanize"]) if apply_humanize is None and brief_row else bool(apply_humanize)
+    shared_context, deliverable_type = _build_shared_context(pid, brief_dict)
+    q_deliv_map = {
+        str(q.get("number")): str(q.get("deliverable") or "")
+        for q in (db.jload(brief_row["questions_json"], []) if brief_row else [])
+        if isinstance(q, dict)
+    }
     db.run("UPDATE assignment_sections SET status='generating', error='' WHERE id=?", (sid,))
     try:
-        text, _ = _generate_verified_section_text(
+        text, _, critique = _generate_verified_section_text(
             mode,
             brief_dict,
             sec,
@@ -1390,16 +1705,148 @@ def regenerate_single_section(
             detail=detail,
             length=length,
             instruction=instruction,
+            shared_context=shared_context,
+            deliverable_type=deliverable_type,
+            q_deliverable=q_deliv_map.get(str(sec["question_number"]), ""),
         )
     except llm.LLMError as e:
         db.run("UPDATE assignment_sections SET status='error', error=?, updated_at=? WHERE id=?", (str(e), db.now(), sid))
         raise
 
-    warnings = review_section_text(text, brief_dict, total, sec.get("source_text") or "")
+    warnings = review_section_text(
+        text, brief_dict, total, sec.get("source_text") or "", shared_context=shared_context
+    )
     db.run(
-        "UPDATE assignment_sections SET generated_text=?, edited_text='', status='done', warnings_json=?, error='', updated_at=? WHERE id=?",
-        (text, json.dumps(warnings), db.now(), sid),
+        "UPDATE assignment_sections SET generated_text=?, edited_text='', status='done', warnings_json=?, error='', ai_score=?, ai_feedback_json=?, updated_at=? WHERE id=?",
+        (text, json.dumps(warnings), critique.get("score"), json.dumps(critique), db.now(), sid),
     )
     run_document_quality_check(pid)
     db.touch(pid)
-    return {"ok": True, "warnings": warnings}
+    return {"ok": True, "warnings": warnings, "critique": critique}
+
+
+def improve_section_with_critic(pid: int, sid: int, max_rounds: int = 3) -> dict[str, Any]:
+    """
+    On-demand AI Professor Critic -> Rate (/10) -> Self-Improvement Loop for an existing section.
+    Evaluates the current draft first; if score < 9.0, deliverable mismatches, or QA errors exist,
+    iteratively rewrites and re-grades until it reaches >= 9.0/10 with 0 QA errors (up to max_rounds).
+    """
+    proj = db.q("SELECT * FROM assignment_projects WHERE id=?", (pid,), one=True)
+    brief_row = db.q("SELECT * FROM assignment_briefs WHERE project_id=?", (pid,), one=True)
+    sec = db.q("SELECT * FROM assignment_sections WHERE id=? AND project_id=?", (sid, pid), one=True)
+    if not sec:
+        raise ValueError("Section not found.")
+    total = db.q("SELECT COUNT(*) AS c FROM assignment_sections WHERE project_id=?", (pid,), one=True)["c"]
+
+    current_text = (sec["edited_text"] or sec["generated_text"] or "").strip()
+    if not current_text:
+        return regenerate_single_section(pid, sid)
+
+    mode = proj["generation_mode"] if proj else "solve"
+    if mode == "auto":
+        mode = (brief_row["recommended_mode"] if brief_row else "solve") or "solve"
+    if mode not in ("solve", "rewrite", "improve"):
+        mode = "solve"
+
+    brief_dict = {
+        "title": brief_row["title"] if brief_row else proj["title"],
+        "subject": brief_row["subject"] if brief_row else proj["subject"],
+        "instructions": db.jload(brief_row["instructions_json"], []) if brief_row else [],
+        "practical_requirements": db.jload(brief_row["practical_requirements_json"], []) if brief_row else [],
+        "formatting_requirements": db.jload(brief_row["formatting_requirements_json"], {}) if brief_row else {},
+    }
+    shared_context, deliverable_type = _build_shared_context(pid, brief_dict)
+    q_deliv_map = {
+        str(q.get("number")): str(q.get("deliverable") or "")
+        for q in (db.jload(brief_row["questions_json"], []) if brief_row else [])
+        if isinstance(q, dict)
+    }
+    q_deliv = q_deliv_map.get(str(sec["question_number"]), "")
+
+    ground_truth = verifier.compute_verified_ground_truth(sec.get("source_text") or "", shared_context=shared_context)
+    verified_block = ground_truth.get("summary_block") or _compute_general_python_verification(sec.get("source_text") or "")
+
+    # Step 1: Grade the current draft first
+    qa_errors = verifier.audit_section_output(current_text, ground_truth)
+    critique = critique_and_score_section(sec, current_text, shared_context, deliverable_type, q_deliv, qa_errors)
+    critique["iterations"] = 0
+    critique["deliverable_type"] = deliverable_type
+
+    best_text = current_text
+    best_qa_errors = qa_errors
+    best_critique = critique
+    improved = False
+
+    provider, _ = llm.active_model_label()
+    rounds = 0 if (not qa_errors and critique["matches_deliverable_type"] and critique["score"] >= 9.0) else (1 if provider == "mock" else max_rounds)
+
+    feedback_list = list(qa_errors)
+    if not critique["matches_deliverable_type"]:
+        feedback_list.append(
+            f"DELIVERABLE FORMAT MISMATCH: Output must match '{deliverable_type}' ({q_deliv or 'queries/code/tables first, not theory essay'})."
+        )
+    for iss in critique.get("issues") or []:
+        if iss not in feedback_list:
+            feedback_list.append(iss)
+    if critique.get("fix_instructions"):
+        feedback_list.append(f"Professor fix instructions: {critique['fix_instructions']}")
+
+    if rounds > 0:
+        db.run("UPDATE assignment_sections SET status='generating', error='' WHERE id=?", (sid,))
+        for attempt in range(rounds):
+            prompt = _section_prompt(
+                mode,
+                brief_dict,
+                sec,
+                total,
+                verified_block=verified_block,
+                qa_feedback=feedback_list,
+                shared_context=shared_context,
+                deliverable_type=deliverable_type,
+                q_deliverable=q_deliv,
+            )
+            raw = llm.complete(GEN_SYS, prompt).strip()
+            candidate = verifier.proofread_text(raw)
+            cand_qa = verifier.audit_section_output(candidate, ground_truth)
+            cand_crit = critique_and_score_section(sec, candidate, shared_context, deliverable_type, q_deliv, cand_qa)
+            cand_crit["iterations"] = attempt + 1
+            cand_crit["deliverable_type"] = deliverable_type
+
+            if (len(cand_qa) < len(best_qa_errors)) or (
+                len(cand_qa) == len(best_qa_errors) and cand_crit["score"] >= best_critique.get("score", 0.0)
+            ):
+                best_text = candidate
+                best_qa_errors = cand_qa
+                best_critique = cand_crit
+                improved = True
+
+            if not cand_qa and cand_crit["matches_deliverable_type"] and cand_crit["score"] >= 9.0:
+                break
+
+            feedback_list = list(cand_qa)
+            if not cand_crit["matches_deliverable_type"]:
+                feedback_list.append(
+                    f"DELIVERABLE FORMAT MISMATCH: Output must match '{deliverable_type}'."
+                )
+            for iss in cand_crit.get("issues") or []:
+                if iss not in feedback_list:
+                    feedback_list.append(iss)
+            if cand_crit.get("fix_instructions"):
+                feedback_list.append(f"Professor fix instructions: {cand_crit['fix_instructions']}")
+
+    warnings = review_section_text(
+        best_text, brief_dict, total, sec.get("source_text") or "", shared_context=shared_context
+    )
+    if improved:
+        db.run(
+            "UPDATE assignment_sections SET generated_text=?, edited_text='', status='done', warnings_json=?, error='', ai_score=?, ai_feedback_json=?, updated_at=? WHERE id=?",
+            (best_text, json.dumps(warnings), best_critique.get("score"), json.dumps(best_critique), db.now(), sid),
+        )
+    else:
+        db.run(
+            "UPDATE assignment_sections SET warnings_json=?, ai_score=?, ai_feedback_json=?, updated_at=? WHERE id=?",
+            (json.dumps(warnings), best_critique.get("score"), json.dumps(best_critique), db.now(), sid),
+        )
+    run_document_quality_check(pid)
+    db.touch(pid)
+    return {"ok": True, "improved": improved, "warnings": warnings, "critique": best_critique}

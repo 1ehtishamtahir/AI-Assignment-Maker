@@ -54,8 +54,17 @@ export function ExportStep({
       <div className="lg:col-span-5 space-y-5">
         {/* Quality Pre-flight */}
         <Card className="p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-ink">Pre-Export Quality Checks</h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-ink">Pre-Export Quality Checks</h2>
+              {typeof project.quality_report?.average_ai_score === "number" && (
+                <Badge
+                  tone={project.quality_report.average_ai_score >= 8.5 ? "success" : "warn"}
+                >
+                  AI Score {project.quality_report.average_ai_score.toFixed(1)}/10
+                </Badge>
+              )}
+            </div>
             <button
               type="button"
               onClick={() =>
