@@ -1412,7 +1412,8 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
                 guild.me: discord.PermissionOverwrite(send_messages=True, attach_files=True, embed_links=True),
             }
         if not ch:
-            ch = await guild.create_text_channel(name, category=cat, topic=topic, overwrites=overwrites)
+            kw = {"overwrites": overwrites} if overwrites else {}
+            ch = await guild.create_text_channel(name, category=cat, topic=topic, **kw)
             created.append(f"#{name}")
         elif read_only and overwrites:
             try:
@@ -1579,7 +1580,7 @@ async def on_message(message: discord.Message):
 # Slash Commands
 # ---------------------------------------------------------------------------
 
-@bot.tree.command(name="setup", description="Create or refresh AI Assignment Maker channels and interactive panels (Admin only on public servers).")
+@bot.tree.command(name="setup", description="Create or refresh AI Assignment Maker channels and panels (Admin only on public servers).")
 async def cmd_setup(inter: discord.Interaction):
     if not inter.guild:
         await inter.response.send_message("Run `/setup` inside a Discord server.", ephemeral=True)
