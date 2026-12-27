@@ -12,14 +12,15 @@ import httpx
 
 from . import db
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 CURATED_GEMINI_MODELS = [
-    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (Recommended — Fast & Multimodal)"},
-    {"id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro (Deep Reasoning & Complex Assignments)"},
-    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite (Lightweight & High-Speed)"},
-    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview (Latest Preview)"},
-    {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview (Latest Pro Preview)"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Recommended — Latest & Multimodal)"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Fast & Lightweight)"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Frontier Reasoning)"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Everyday Multimodal)"},
+    {"id": "gemini-3.7-flash", "label": "Gemini 3.7 Flash"},
 ]
 
 
@@ -109,10 +110,11 @@ def complete(
             if json_mode:
                 body["generationConfig"] = {"responseMimeType": "application/json"}
 
-            # Try selected model with backoff on transient 429/500/503; if still overloaded, fall back to stable gemini-2.5-flash
+            # Try selected model with backoff on transient 429/500/503; if still overloaded, fall back to stable defaults
             models_to_try = [m]
-            if m != DEFAULT_GEMINI_MODEL:
-                models_to_try.append(DEFAULT_GEMINI_MODEL)
+            for fb in (DEFAULT_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+                if fb not in models_to_try:
+                    models_to_try.append(fb)
 
             last_err: Exception | None = None
             for cand_model in models_to_try:
@@ -205,18 +207,18 @@ def list_gemini_models(override_key: str = "") -> list[dict[str, str]]:
             display = m.get("displayName") or name
             out.append({"id": name, "label": f"{display} ({name})"})
 
-        # Prefer stable 2.5 flash/pro first, then newer preview models
+        # Prefer active latest Gemini 3.8 / 4 / 3.5 models first
         def _rank(item: dict[str, str]):
             mid = item["id"].lower()
-            if mid == "gemini-2.5-flash":
+            if mid == "gemini-3.8-flash":
                 return (0, mid)
-            if mid == "gemini-2.5-pro":
+            if mid == "gemini-3.5-flash-lite":
                 return (1, mid)
             ver_m = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
             ver = float(ver_m.group(1)) if ver_m else 0.0
             is_lite = 1 if "lite" in mid else 0
             is_preview = 1 if ("preview" in mid or "exp" in mid) else 0
-            return (2, is_preview, is_lite, -ver, mid)
+            return (2, is_preview, -ver, is_lite, mid)
 
         out.sort(key=_rank)
         return out or CURATED_GEMINI_MODELS

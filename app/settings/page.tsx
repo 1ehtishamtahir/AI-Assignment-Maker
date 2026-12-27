@@ -65,11 +65,11 @@ const DEFAULT_SETTINGS: UserSettings = {
 };
 
 const GEMINI_PRESETS = [
-  { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (Recommended — Fast & Multimodal)" },
-  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (Deep Reasoning)" },
-  { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite (Ultra Fast)" },
-  { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview (Latest Preview)" },
-  { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview (Latest Pro Preview)" },
+  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash (Recommended — Latest & Multimodal)" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite (Fast & Lightweight)" },
+  { id: "gemini-4-neon", label: "Gemini 4 Neon (Frontier Reasoning)" },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (Everyday Multimodal)" },
+  { id: "gemini-3.7-flash", label: "Gemini 3.7 Flash" },
 ];
 
 export default function SettingsPage() {

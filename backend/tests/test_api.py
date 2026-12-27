@@ -278,7 +278,7 @@ def test_gemini_multimodal_analysis_and_models(monkeypatch):
     # 2. Curated Gemini models returned cleanly
     mres = client.post("/api/settings/models", json={})
     assert mres.status_code == 200
-    assert any(m["id"] == "gemini-2.5-flash" for m in mres.json()["models"])
+    assert any(m["id"] == "gemini-3.8-flash" for m in mres.json()["models"])
 
     # 3. Direct Gemini multimodal analysis of an uploaded PNG image (without local OCR)
     fake_ai_json = json.dumps({

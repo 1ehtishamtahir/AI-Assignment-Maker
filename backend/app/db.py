@@ -181,7 +181,7 @@ def init() -> None:
                 env_provider = "gemini" if env_gemini else ("openai" if env_openai else "mock")
             env_key = env_gemini if env_provider == "gemini" else (env_openai if env_provider == "openai" else "")
             env_model = os.environ.get("AI_MODEL", "").strip() or (
-                "gemini-2.5-flash" if env_provider == "gemini" else ""
+                "gemini-3.8-flash" if env_provider == "gemini" else ""
             )
             c.execute(
                 """INSERT INTO user_settings(
