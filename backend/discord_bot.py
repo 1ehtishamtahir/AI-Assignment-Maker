@@ -596,7 +596,7 @@ class EditUniversityModal(discord.ui.Modal, title="Set University Info"):
             max_length=50,
         )
         self.u_sync = discord.ui.TextInput(
-            label="Apply to all existing student profiles? (yes/no)",
+            label="Apply to all student profiles? (yes/no)",
             default="yes",
             required=False,
             max_length=10,
