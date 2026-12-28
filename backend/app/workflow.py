@@ -668,7 +668,7 @@ def critique_and_score_section(
         draft=(draft or "")[:12000],
     )
     try:
-        raw = llm.complete(CRITIC_SYS, prompt, json_mode=True, timeout=60)
+        raw = llm.complete(CRITIC_SYS, prompt, json_mode=True, timeout=22 if db.IS_VERCEL else 45)
         parsed = llm.parse_json(raw)
         score_val = float(parsed.get("score", 8.0))
         score_val = max(0.0, min(10.0, round(score_val, 1)))
@@ -748,7 +748,7 @@ def _compute_general_python_verification(source_text: str) -> str:
             PY_VERIFY_SYS,
             f"Write a concise pure-Python verification script that computes all exact numerical answers "
             f"for this assignment question and prints them clearly:\n\n{source_text[:3500]}",
-            timeout=30,
+            timeout=16 if db.IS_VERCEL else 30,
         )
         m = re.search(r"```(?:python)?\s*\n([\s\S]*?)```", raw, re.I)
         code = (m.group(1) if m else raw).strip()
@@ -790,7 +790,7 @@ def _generate_verified_section_text(
         verified_block = _compute_general_python_verification(sec.get("source_text") or "")
 
     provider, _ = llm.active_model_label()
-    max_rounds = 1 if provider == "mock" else 3
+    max_rounds = 1 if provider == "mock" else (2 if db.IS_VERCEL else 3)
     feedback_list: list[str] = []
 
     best_text = ""
@@ -1202,6 +1202,7 @@ def node_analyze_assignment(state: WorkflowState) -> WorkflowState:
             ANALYZE_SYS,
             ANALYZE_PROMPT.format(text=prompt_text),
             json_mode=True,
+            timeout=40 if db.IS_VERCEL else 90,
             attachments=attachments,
         )
         parsed = llm.parse_json(raw_out)
@@ -1434,7 +1435,7 @@ def node_generate_section(state: WorkflowState) -> WorkflowState:
 
     completed = 0
     errors: list[str] = []
-    workers = min(3, len(targets))
+    workers = min(5 if db.IS_VERCEL else 3, len(targets))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(contextvars.copy_context().run, _work, s): s for s in targets}
         for fut in as_completed(futures):

@@ -37,7 +37,12 @@ export async function api<T = any>(
       if (typeof data?.detail === "string") msg = data.detail;
       else if (data?.detail) msg = JSON.stringify(data.detail);
     } catch {
-      // keep statusText
+      if (res.status === 504) {
+        msg =
+          "The AI request timed out on the serverless gateway (HTTP 504). Please retry — automatic fast failover to healthy Gemini models is active.";
+      } else if (res.status === 502 || res.status === 503) {
+        msg = `The backend or AI model is temporarily busy (HTTP ${res.status}). Please retry in a few seconds.`;
+      }
     }
     throw new Error(msg);
   }

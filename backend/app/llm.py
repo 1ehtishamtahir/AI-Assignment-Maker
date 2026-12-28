@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 from typing import Any
 
@@ -13,18 +14,20 @@ import httpx
 from . import db
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODEL = "gemini-3.1-flash-lite"
 GEMINI_FALLBACK_CHAIN = (
     DEFAULT_GEMINI_MODEL,
-    FALLBACK_GEMINI_MODEL,
     "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.7-flash",
     "gemini-3-flash-preview",
 )
 _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 
 CURATED_GEMINI_MODELS = [
-    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Recommended — Latest & Multimodal)"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Latest & Multimodal)"},
+    {"id": "gemini-3.1-flash-lite", "label": "Gemini 3.1 Flash-Lite (Ultra-Fast & Reliable)"},
     {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Fast & Lightweight)"},
     {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Frontier Reasoning)"},
     {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen (Everyday Multimodal)"},
@@ -118,7 +121,8 @@ def complete(
             if json_mode:
                 body["generationConfig"] = {"responseMimeType": "application/json"}
 
-            # Smart multi-model failover: skip daily-exhausted models immediately and fail over cleanly
+            # Smart multi-model failover with strict wall-clock budget (prevents Vercel 60s 504 timeouts
+            # and Discord stalls whenever Google Gemini returns 503 high-demand spikes).
             now_ts = time.time()
             models_to_try = [m]
             for fb in GEMINI_FALLBACK_CHAIN:
@@ -128,12 +132,24 @@ def complete(
             active_models = [cm for cm in models_to_try if _MODEL_COOLDOWN_UNTIL.get(cm, 0.0) <= now_ts]
             ordered_models = active_models or models_to_try
 
+            overall_budget = min(float(timeout), 46.0) if db.IS_VERCEL else float(timeout)
+            per_call_cap = 16.0 if db.IS_VERCEL else min(float(timeout), 45.0)
+            deadline = time.monotonic() + overall_budget
+
             last_err: Exception | None = None
             for cand_model in ordered_models:
+                remaining = deadline - time.monotonic()
+                if remaining < 2.5:
+                    break
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
-                for attempt in range(3):
+                max_attempts = 1 if db.IS_VERCEL else 2
+                for attempt in range(max_attempts):
+                    remaining = deadline - time.monotonic()
+                    if remaining < 2.5:
+                        break
+                    call_timeout = max(3.0, min(per_call_cap, remaining))
                     try:
-                        r = httpx.post(url, json=body, headers={"x-goog-api-key": key}, timeout=timeout)
+                        r = httpx.post(url, json=body, headers={"x-goog-api-key": key}, timeout=call_timeout)
                         if r.status_code == 404:
                             _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 1800
                             last_err = httpx.HTTPStatusError("HTTP 404", request=r.request, response=r)
@@ -150,26 +166,34 @@ def complete(
                                 or re.search(r"retry in \d+h", resp_txt, re.I)
                             ):
                                 _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 1800
+                                print(f"[LLM] {cand_model} daily quota exhausted -> failover (30m cooldown)", file=sys.stderr, flush=True)
                                 break
-                            # Per-minute RPM limit -> short 25s cooldown & fail over to next model
-                            if r.status_code == 429 and ("per minute" in resp_txt.lower() or "PerMinute" in resp_txt):
+                            # Per-minute RPM limit -> short 25s cooldown & immediate failover
+                            if r.status_code == 429:
                                 _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 25
+                                print(f"[LLM] {cand_model} HTTP 429 -> failover (25s cooldown)", file=sys.stderr, flush=True)
                                 break
-                            if attempt < 2:
-                                time.sleep(1.5 * (attempt + 1))
+                            # 502/503/504 high-demand / upstream overload -> 120s cooldown & IMMEDIATE failover
+                            if r.status_code in (502, 503, 504):
+                                _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 120
+                                print(f"[LLM] {cand_model} HTTP {r.status_code} (overloaded) -> failover (120s cooldown)", file=sys.stderr, flush=True)
+                                break
+                            # Transient 500 -> brief retry locally, immediate failover on Vercel
+                            if attempt + 1 < max_attempts and (deadline - time.monotonic()) > 4.0:
+                                time.sleep(0.6)
                                 continue
+                            _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 60
                             break
                         r.raise_for_status()
                         return _extract_gemini_text(r.json())
                     except (httpx.ConnectError, httpx.ReadTimeout) as e:
                         last_err = e
-                        if attempt < 2:
-                            time.sleep(1.5 * (attempt + 1))
-                            continue
+                        _MODEL_COOLDOWN_UNTIL[cand_model] = time.time() + 120
+                        print(f"[LLM] {cand_model} {type(e).__name__} -> failover (120s cooldown)", file=sys.stderr, flush=True)
                         break
             if last_err is not None:
                 raise last_err
-            raise LLMError("Gemini request failed after retries.")
+            raise LLMError("Gemini request timed out before a healthy model responded. Please retry.")
 
         if provider in ("openai", "local"):
             if provider == "openai":

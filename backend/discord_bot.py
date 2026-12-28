@@ -74,6 +74,7 @@ TEMPLATES = [
 MODES = ["auto", "solve", "rewrite", "improve"]
 MODELS = [
     ("gemini-3.8-flash", "Gemini 3.8 Flash (Latest)"),
+    ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite (Ultra-Fast)"),
     ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite (Fast)"),
     ("gemini-4-neon", "Gemini 4 Neon (Frontier)"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
@@ -1583,6 +1584,7 @@ async def on_message(message: discord.Message):
         if not filename and not text_prompt:
             return
 
+        print(f"[Discord Bot] Assignment drop in '{message.guild.name if message.guild else 'DM'}' by {message.author} (file={filename or 'text'})", flush=True)
         status_msg = await message.reply("Analyzing assignment with Gemini AI…")
         try:
             def _run_ana():
@@ -1591,8 +1593,23 @@ async def on_message(message: discord.Message):
             bundle = await asyncio.to_thread(_run_ana)
             view = AssignmentConfirmView(bundle["project"]["id"], bundle, guild_id=gid)
             await status_msg.edit(content=None, embed=view.build_embed(), view=view)
+            print(f"[Discord Bot] Analyzed project #{bundle['project']['id']} cleanly.", flush=True)
         except Exception as e:
+            print(f"[Discord Bot] Analysis error: {e}", file=sys.stderr, flush=True)
             await status_msg.edit(content=f"Analysis failed: `{e}`")
+
+
+@bot.tree.error
+async def on_app_command_error(inter: discord.Interaction, error: app_commands.AppCommandError):
+    print(f"[Discord Bot] Slash command error ({inter.command}): {error}", file=sys.stderr, flush=True)
+    msg = f"Command failed: `{error}`"
+    try:
+        if inter.response.is_done():
+            await inter.followup.send(msg, ephemeral=True)
+        else:
+            await inter.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------

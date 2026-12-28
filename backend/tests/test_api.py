@@ -573,6 +573,42 @@ def test_per_guild_database_isolation_zero_conflict():
         assert len(courses1) == 1 and courses1[0]["id"] == c1["id"]
 
 
+def test_gemini_fast_503_failover_and_cooldown(monkeypatch):
+    """When primary model returns HTTP 503, llm.complete must immediately failover & cool it down."""
+    import httpx
+
+    db.update_settings({"ai_provider": "gemini", "ai_model": "gemini-3.8-flash", "api_key": "fake-key-503"})
+    llm_mod._MODEL_COOLDOWN_UNTIL.clear()
+    called_models: list[str] = []
+
+    def _fake_post(url, json=None, headers=None, timeout=None):
+        model_id = url.split("/models/", 1)[1].split(":generateContent", 1)[0]
+        called_models.append(model_id)
+        req = httpx.Request("POST", url)
+        if model_id == "gemini-3.8-flash":
+            return httpx.Response(503, json={"error": {"code": 503, "message": "high demand"}}, request=req)
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "OK_FAST_FAILOVER"}]}}]},
+            request=req,
+        )
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    # First call hits 3.8-flash ONCE (no wasted 3x retries!), gets 503, immediately fails over to 3.1-flash-lite
+    out1 = llm_mod.complete("Sys", "Say OK", timeout=30)
+    assert out1 == "OK_FAST_FAILOVER"
+    assert called_models == ["gemini-3.8-flash", "gemini-3.1-flash-lite"]
+    assert llm_mod._MODEL_COOLDOWN_UNTIL.get("gemini-3.8-flash", 0) > time.time()
+
+    # Second call skips cooled-down 3.8-flash completely and goes straight to healthy 3.1-flash-lite!
+    called_models.clear()
+    out2 = llm_mod.complete("Sys", "Say OK again", timeout=30)
+    assert out2 == "OK_FAST_FAILOVER"
+    assert called_models == ["gemini-3.1-flash-lite"]
+    llm_mod._MODEL_COOLDOWN_UNTIL.clear()
+
+
 
 
 
