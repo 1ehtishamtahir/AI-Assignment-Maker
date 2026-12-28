@@ -47,6 +47,7 @@ PUBLIC_CATEGORY_NAME = "AI Assignment by Ehtisham"
 CH_DROP = "assignments-drop"
 CH_PROFILES = "student-profiles"
 CH_STUDENT_INFO = "student-info"
+CH_UNI_INFO = "university-info"
 CH_COURSES = "courses-info"
 CH_SETTINGS = "bot-settings"
 CH_HISTORY = "assignment-history"
@@ -558,6 +559,90 @@ class AddCourseModal(discord.ui.Modal, title="Add Saved Course"):
                 f"Saved course **{c['course_code']} — {c['course_name']}** (Instructor: {c['instructor'] or '—'}).",
                 ephemeral=True,
             )
+
+
+class EditUniversityModal(discord.ui.Modal, title="Set University Info"):
+    def __init__(self, refresh_callback=None, guild_id: int | None = None, defaults: dict[str, Any] | None = None):
+        super().__init__()
+        self.refresh_callback = refresh_callback
+        self.guild_id = guild_id
+        defaults = defaults or {}
+        self.u_name = discord.ui.TextInput(
+            label="University / Institution Name",
+            placeholder="e.g. University of Central Punjab",
+            default=str(defaults.get("institution") or "")[:100],
+            required=True,
+            max_length=100,
+        )
+        self.u_dept = discord.ui.TextInput(
+            label="Department / Faculty",
+            placeholder="e.g. Faculty of Information Technology & CS",
+            default=str(defaults.get("department") or "")[:100],
+            required=False,
+            max_length=100,
+        )
+        self.u_sec = discord.ui.TextInput(
+            label="Default Section / Class (optional)",
+            placeholder="e.g. BSCS-5A or ADPCS-3",
+            default=str(defaults.get("section") or "")[:50],
+            required=False,
+            max_length=50,
+        )
+        self.u_sem = discord.ui.TextInput(
+            label="Default Semester (optional)",
+            placeholder="e.g. Fall 2026",
+            default=str(defaults.get("semester") or "")[:50],
+            required=False,
+            max_length=50,
+        )
+        self.u_sync = discord.ui.TextInput(
+            label="Apply to all existing student profiles? (yes/no)",
+            default="yes",
+            required=False,
+            max_length=10,
+        )
+        for item in (self.u_name, self.u_dept, self.u_sec, self.u_sem, self.u_sync):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=(self.refresh_callback is None))
+        gid = interaction.guild_id or self.guild_id
+        inst = self.u_name.value.strip()
+        dept = self.u_dept.value.strip()
+        sec = self.u_sec.value.strip()
+        sem = self.u_sem.value.strip()
+        apply_all = (self.u_sync.value or "yes").strip().lower() not in ("no", "n", "false", "0")
+
+        def _save():
+            with db.guild_context(gid):
+                patch_details: dict[str, Any] = {"institution": inst, "department": dept}
+                if sec:
+                    patch_details["section"] = sec
+                if sem:
+                    patch_details["semester"] = sem
+                db.update_settings({"default_student_details": patch_details})
+                synced = 0
+                if apply_all:
+                    for p in db.list_profiles():
+                        p_patch: dict[str, Any] = {"institution": inst}
+                        if dept:
+                            p_patch["department"] = dept
+                        if sec and not p.get("section"):
+                            p_patch["section"] = sec
+                        if sem and not p.get("semester"):
+                            p_patch["semester"] = sem
+                        db.update_profile(p["id"], p_patch)
+                        synced += 1
+                return synced
+
+        synced_count = await asyncio.to_thread(_save)
+        note = f"Saved University Info: **{inst}**" + (f" ({dept})" if dept else "")
+        if synced_count:
+            note += f" · synced to {synced_count} student profile(s)."
+        if self.refresh_callback:
+            await self.refresh_callback(interaction, note)
+        else:
+            await interaction.followup.send(note, ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1288,140 @@ class LogoAssignView(discord.ui.View):
         self.add_item(sel)
 
 
+class UniversityInfoPanelView(discord.ui.View):
+    def __init__(self, guild_id: int | None = None):
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self._defaults: dict[str, Any] = {}
+        self._rebuild()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        msg = f"University info error: `{error}`"
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
+    def build_embed(self) -> discord.Embed:
+        with db.guild_context(self.guild_id):
+            d = dict((db.get_public_settings().get("default_student_details") or {}))
+        self._defaults = d
+        em = discord.Embed(
+            title="University Info & Title Page Branding",
+            description=(
+                "Configure the **University Name**, **Department / Faculty**, and **University Logo** used on every assignment title page in this server.\n"
+                "Drop any **PNG/JPG** logo directly in this channel (or run `/logo`) to update the title page crest!\n"
+                f"{DEV_CREDIT_MD}"
+            ),
+            color=discord.Color.from_rgb(37, 78, 219),
+        )
+        em.add_field(name="University / Institution", value=f"**{d.get('institution') or 'Not set yet'}**", inline=False)
+        em.add_field(name="Department / Faculty", value=d.get("department") or "—", inline=True)
+        sec_sem = " · ".join(x for x in (d.get("section"), d.get("semester")) if x) or "—"
+        em.add_field(name="Default Section / Semester", value=sec_sem, inline=True)
+        logo = d.get("logo_filename") or ""
+        em.add_field(
+            name="University Logo",
+            value=f"Set ✓ (`{logo}`)" if logo else "Not set — drop PNG/JPG here or run `/logo`",
+            inline=False,
+        )
+        em.set_footer(text=_db_badge_text(self.guild_id))
+        return em
+
+    async def _safe_refresh(self, inter: discord.Interaction, confirm_note: str = "") -> None:
+        gid = inter.guild_id or self.guild_id
+        if not inter.response.is_done():
+            await inter.response.defer()
+
+        def _build():
+            fv = UniversityInfoPanelView(guild_id=gid)
+            return fv, fv.build_embed()
+
+        fresh, em = await asyncio.to_thread(_build)
+        try:
+            await inter.edit_original_response(embed=em, view=fresh)
+            if confirm_note:
+                await inter.followup.send(confirm_note, ephemeral=True)
+        except Exception:
+            await inter.followup.send(confirm_note or "Updated university info.", embed=em, view=fresh, ephemeral=True)
+
+    def _rebuild(self):
+        self.clear_items()
+        with db.guild_context(self.guild_id):
+            self._defaults = dict((db.get_public_settings().get("default_student_details") or {}))
+
+        btn_edit = discord.ui.Button(
+            label="Add / Edit University Info",
+            style=discord.ButtonStyle.success,
+            custom_id="aam_uni_edit",
+            row=0,
+        )
+
+        async def _edit(inter: discord.Interaction):
+            gid = inter.guild_id or self.guild_id
+            async def _done(m_inter: discord.Interaction, note: str):
+                await self._safe_refresh(m_inter, note)
+            await inter.response.send_modal(
+                EditUniversityModal(refresh_callback=_done, guild_id=gid, defaults=self._defaults)
+            )
+
+        btn_edit.callback = _edit
+        self.add_item(btn_edit)
+
+        btn_logo = discord.ui.Button(
+            label="Upload University Logo",
+            style=discord.ButtonStyle.primary,
+            custom_id="aam_uni_logo",
+            row=0,
+        )
+
+        async def _logo(inter: discord.Interaction):
+            await inter.response.send_message(
+                "**Two easy ways to upload your University Logo:**\n"
+                f"1. **Drag & drop** your PNG/JPG university logo image right here in `#{CH_UNI_INFO}`!\n"
+                "2. Or run **`/logo`** anywhere and attach your PNG/JPG logo.\n"
+                "It will automatically appear centered below your university name on every cover page.",
+                ephemeral=True,
+            )
+
+        btn_logo.callback = _logo
+        self.add_item(btn_logo)
+
+        btn_rm = discord.ui.Button(
+            label="Remove Logo",
+            style=discord.ButtonStyle.danger,
+            custom_id="aam_uni_rm_logo",
+            row=0,
+        )
+
+        async def _rm_logo(inter: discord.Interaction):
+            await inter.response.defer()
+            gid = inter.guild_id or self.guild_id
+            def _clear():
+                with db.guild_context(gid):
+                    db.update_settings({"default_student_details": {"logo_filename": ""}})
+                    for p in db.list_profiles():
+                        db.update_profile(p["id"], {"logo_filename": ""})
+            await asyncio.to_thread(_clear)
+            await self._safe_refresh(inter, "Removed university logo from this server.")
+
+        btn_rm.callback = _rm_logo
+        self.add_item(btn_rm)
+
+        btn_ref = discord.ui.Button(
+            label="Refresh",
+            style=discord.ButtonStyle.secondary,
+            custom_id="aam_uni_refresh",
+            row=0,
+        )
+
+        async def _ref(inter: discord.Interaction):
+            await self._safe_refresh(inter)
+
+        btn_ref.callback = _ref
+        self.add_item(btn_ref)
+
+
 class CoursesPanelView(discord.ui.View):
     def __init__(self, guild_id: int | None = None):
         super().__init__(timeout=None)
@@ -1495,7 +1714,8 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
     else:
         specs = [
             (CH_DROP, f"Drop your assignment file (PDF, DOCX, PNG, JPG) or paste questions here. {DEV_CREDIT_TEXT}", False),
-            (CH_STUDENT_INFO, f"Add/edit student details (Submitted By, Roll No, University) & drop university logos here. {DEV_CREDIT_TEXT}", False),
+            (CH_UNI_INFO, f"Set your University Name, Department/Faculty & drop your University Logo PNG/JPG here. {DEV_CREDIT_TEXT}", False),
+            (CH_STUDENT_INFO, f"Add/edit student details (Submitted By, Roll No, Section) & drop university logos here. {DEV_CREDIT_TEXT}", False),
             (CH_HISTORY, f"Automatic archive of completed assignment DOCX & PDF exports. {DEV_CREDIT_TEXT}", True),
         ]
 
@@ -1564,6 +1784,7 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
         await _post_or_refresh(channels[CH_COURSES], CoursesPanelView)
         await _post_or_refresh(channels[CH_SETTINGS], SettingsPanelView)
     else:
+        await _post_or_refresh(channels[CH_UNI_INFO], UniversityInfoPanelView)
         await _post_or_refresh(channels[CH_STUDENT_INFO], ProfilesPanelView)
 
     # Welcome card in #assignments-drop with Developer Credits
@@ -1577,10 +1798,12 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
         title="AI Assignment by Ehtisham — Drop Any Assignment Here" if not is_primary else "Drop Any Assignment Here",
         description=(
             "Upload a **PDF, DOCX, PNG, or JPG** — or paste your assignment text directly in this channel.\n"
-            "1. Add your student details & university logo in "
-            + (f"`#{CH_PROFILES}`" if is_primary else f"`#{CH_STUDENT_INFO}`")
-            + " (or run `/logo`).\n"
-            "2. Drop your assignment here → verify details with buttons → receive **HEC-formatted DOCX + PDF**.\n\n"
+            + (
+                f"1. Add your student details & university logo in `#{CH_PROFILES}` (or run `/logo`).\n"
+                if is_primary
+                else f"1. Set your university name & logo in `#{CH_UNI_INFO}` and add student details in `#{CH_STUDENT_INFO}`.\n"
+            )
+            + "2. Drop your assignment here → verify details with buttons → receive **HEC-formatted DOCX + PDF**.\n\n"
             f"{DEV_CREDIT_MD}"
         ),
         color=discord.Color.from_rgb(37, 78, 219),
@@ -1600,7 +1823,7 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
 async def on_ready():
     print(f"[Discord Bot] Logged in as {bot.user} (ID: {bot.user.id}) in {len(bot.guilds)} server(s)")
     # Register persistent views so buttons/dropdowns stay live across bot restarts
-    for view_cls in (ProfilesPanelView, CoursesPanelView, SettingsPanelView):
+    for view_cls in (ProfilesPanelView, UniversityInfoPanelView, CoursesPanelView, SettingsPanelView):
         try:
             bot.add_view(view_cls())
         except Exception as e:
@@ -1636,8 +1859,8 @@ async def on_message(message: discord.Message):
     ch_name = getattr(message.channel, "name", "")
     gid = message.guild.id if message.guild else None
 
-    # 1. University Logo drop inside #student-profiles or #student-info
-    if ch_name in (CH_PROFILES, CH_STUDENT_INFO) and message.attachments:
+    # 1. University Logo drop inside #university-info, #student-profiles, or #student-info
+    if ch_name in (CH_UNI_INFO, CH_PROFILES, CH_STUDENT_INFO) and message.attachments:
         att = message.attachments[0]
         ext = Path(att.filename).suffix.lower()
         if ext in (".png", ".jpg", ".jpeg"):
@@ -1648,7 +1871,16 @@ async def on_message(message: discord.Message):
                     (db.active_assets_dir() / out_name).write_bytes(data)
                     db.update_settings({"default_student_details": {"logo_filename": out_name}})
                     profs = db.list_profiles()
-                    if not profs:
+                    if ch_name == CH_UNI_INFO:
+                        for p in profs:
+                            db.update_profile(p["id"], {"logo_filename": out_name})
+                        reply_txt = (
+                            f"University logo saved (`{out_name}`) and applied as **server default**"
+                            + (f" + all **{len(profs)} student profile(s)**" if profs else "")
+                            + "!"
+                        )
+                        view_obj = None
+                    elif not profs:
                         reply_txt = f"University logo saved as **Default Logo** (`{out_name}`). It will automatically appear on every new cover page in this server!"
                         view_obj = None
                     elif len(profs) == 1:
@@ -1662,6 +1894,16 @@ async def on_message(message: discord.Message):
                     await message.reply(reply_txt, view=view_obj)
                 else:
                     await message.reply(reply_txt)
+                # Refresh the pinned #university-info panel if present
+                if ch_name == CH_UNI_INFO:
+                    try:
+                        async for pmsg in message.channel.history(limit=15):
+                            if pmsg.author.id == bot.user.id and pmsg.embeds:
+                                uv = UniversityInfoPanelView(guild_id=gid)
+                                await pmsg.edit(embed=uv.build_embed(), view=uv)
+                                break
+                    except Exception:
+                        pass
         return
 
     # 2. Main Output-Only Assignment Drop Zone (#assignments-drop)
@@ -1781,6 +2023,16 @@ async def cmd_logo(inter: discord.Interaction, image: discord.Attachment, apply_
         )
     else:
         await inter.followup.send(f"Saved `{image.filename}` as your **default university logo** for this server.", ephemeral=True)
+
+
+@bot.tree.command(name="university", description="Set University Name, Department/Faculty, and University Logo for this server.")
+async def cmd_university(inter: discord.Interaction):
+    await inter.response.defer(ephemeral=True)
+    def _build():
+        v = UniversityInfoPanelView(guild_id=inter.guild_id)
+        return v, v.build_embed()
+    v, em = await asyncio.to_thread(_build)
+    await inter.followup.send(embed=em, view=v, ephemeral=True)
 
 
 @bot.tree.command(name="profiles", description="Manage multiple student profiles (Submitted By, Roll No, University Logo).")
