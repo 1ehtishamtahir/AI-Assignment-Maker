@@ -123,7 +123,11 @@ def _full_project(row: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "langgraph_stages": len(workflow.WORKFLOW_STAGES)}
+    return {
+        "ok": True,
+        "langgraph_stages": len(workflow.WORKFLOW_STAGES),
+        "storage": "turso" if db.use_turso() else ("ephemeral_tmp" if db.IS_VERCEL else "local_sqlite"),
+    }
 
 
 @app.get("/api/workflow/graph")
@@ -267,9 +271,10 @@ def duplicate_project(pid: int):
 @app.delete("/api/projects/{pid}")
 def delete_project(pid: int):
     _project_or_404(pid)
-    for tbl in ("uploaded_files", "document_exports"):
+    for tbl, kind in (("uploaded_files", "upload"), ("document_exports", "export")):
         for r in db.q(f"SELECT storage_path FROM {tbl} WHERE project_id=?", (pid,)):
             Path(r["storage_path"]).unlink(missing_ok=True)
+            db.delete_blob(kind, r["storage_path"])
     db.run("DELETE FROM assignment_projects WHERE id=?", (pid,))
     return {"ok": True}
 
@@ -287,8 +292,8 @@ async def upload_file(pid: int, file: UploadFile = File(...)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     ext = Path(file.filename or "").suffix.lower()
-    path = db.UPLOADS_DIR / f"{pid}_{uuid.uuid4().hex}{ext}"
-    path.write_bytes(data)
+    mime, _ = mimetypes.guess_type(file.filename or "")
+    path = db.save_blob("upload", f"{pid}_{uuid.uuid4().hex}{ext}", data, mime or "")
     fid = db.run(
         "INSERT INTO uploaded_files(project_id, original_filename, file_type, file_size, storage_path, created_at) "
         "VALUES(?,?,?,?,?,?)",
@@ -301,10 +306,11 @@ async def upload_file(pid: int, file: UploadFile = File(...)):
 @app.get("/api/projects/{pid}/files/{fid}/preview")
 def preview_file(pid: int, fid: int):
     f = db.q("SELECT * FROM uploaded_files WHERE id=? AND project_id=?", (fid, pid), one=True)
-    if not f or not Path(f["storage_path"]).exists():
+    local_p = db.ensure_local_file("upload", f["storage_path"]) if f else None
+    if not f or not local_p:
         raise HTTPException(404, "File not found.")
     mime, _ = mimetypes.guess_type(f["original_filename"])
-    return FileResponse(f["storage_path"], media_type=mime or "application/octet-stream")
+    return FileResponse(str(local_p), media_type=mime or "application/octet-stream")
 
 
 @app.delete("/api/projects/{pid}/files/{fid}")
@@ -313,6 +319,7 @@ def delete_file(pid: int, fid: int):
     if not f:
         raise HTTPException(404, "File not found.")
     Path(f["storage_path"]).unlink(missing_ok=True)
+    db.delete_blob("upload", f["storage_path"])
     db.run("DELETE FROM uploaded_files WHERE id=?", (fid,))
     db.touch(pid)
     return {"ok": True}
@@ -724,7 +731,8 @@ def list_exports(pid: int):
 @app.get("/api/exports/{eid}/download")
 def download_export(eid: int):
     exp = db.q("SELECT * FROM document_exports WHERE id=?", (eid,), one=True)
-    if not exp or not Path(exp["storage_path"]).exists():
+    local_p = db.ensure_local_file("export", exp["storage_path"]) if exp else None
+    if not exp or not local_p:
         raise HTTPException(404, "Export file not found.")
     proj = db.q("SELECT title, doc_settings_json FROM assignment_projects WHERE id=?", (exp["project_id"],), one=True)
     cfg = db.jload(proj["doc_settings_json"], {}) if proj else {}
@@ -735,7 +743,7 @@ def download_export(eid: int):
     ]
     raw_name = "_".join(p for p in parts if p)
     safe = "".join(ch for ch in raw_name if ch.isalnum() or ch in " -_")[:75].strip().replace(" ", "_") or "assignment"
-    return FileResponse(exp["storage_path"], filename=f"{safe}.{exp['format']}")
+    return FileResponse(str(local_p), filename=f"{safe}.{exp['format']}")
 
 
 # ---------------------------------------------------------------------------
@@ -798,18 +806,19 @@ def _save_image_asset(prefix: str, filename: str, data: bytes) -> str:
     if not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8")):
         raise HTTPException(400, "File content does not match a valid PNG or JPEG image.")
     out_name = f"{prefix}_{uuid.uuid4().hex[:10]}{ext}"
-    (db.ASSETS_DIR / out_name).write_bytes(data)
+    mime, _ = mimetypes.guess_type(out_name)
+    db.save_blob("asset", out_name, data, mime or "image/png")
     return out_name
 
 
 @app.get("/api/assets/{filename}")
 def get_asset(filename: str):
     safe = Path(filename).name
-    path = db.ASSETS_DIR / safe
-    if not path.exists() or not path.is_file():
+    path = db.ensure_local_file("asset", safe)
+    if not path or not path.is_file():
         raise HTTPException(404, "Asset not found.")
     mime, _ = mimetypes.guess_type(safe)
-    return FileResponse(path, media_type=mime or "image/png")
+    return FileResponse(str(path), media_type=mime or "image/png")
 
 
 @app.post("/api/projects/{pid}/logo")

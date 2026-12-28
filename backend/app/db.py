@@ -1,7 +1,9 @@
-"""SQLite persistence matching Section 8 of Project MD.md."""
+"""SQLite + optional hosted Turso (LibSQL Hrana HTTP) persistence matching Section 8 of Project MD.md."""
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -9,6 +11,8 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+import httpx
 
 IS_VERCEL = bool(os.environ.get("VERCEL"))
 DATA_DIR = (
@@ -30,6 +34,118 @@ _CTX_UPLOADS_DIR: ContextVar[Path | None] = ContextVar("aam_uploads_dir", defaul
 _CTX_EXPORTS_DIR: ContextVar[Path | None] = ContextVar("aam_exports_dir", default=None)
 _CTX_ASSETS_DIR: ContextVar[Path | None] = ContextVar("aam_assets_dir", default=None)
 _INITIALIZED_GUILDS: set[str] = set()
+_INITIALIZED_TARGETS: set[str] = set()
+_TURSO_CLIENT: httpx.Client | None = None
+_TURSO_CLIENT_KEY: tuple[str, str] | None = None
+
+
+def _turso_config() -> tuple[str, str]:
+    """Return (https_pipeline_url, auth_token) if hosted Turso is configured for the active context."""
+    # Per-guild local SQLite override (Discord isolated servers) stays on local SQLite unless explicitly overridden
+    if _CTX_DB_PATH.get() is not None:
+        return "", ""
+    raw_url = (os.environ.get("TURSO_DATABASE_URL") or "").strip()
+    token = (os.environ.get("TURSO_AUTH_TOKEN") or "").strip()
+    if not raw_url or not token:
+        return "", ""
+    if raw_url.startswith("libsql://"):
+        base = "https://" + raw_url[len("libsql://"):]
+    elif raw_url.startswith(("http://", "https://")):
+        base = raw_url
+    else:
+        base = "https://" + raw_url
+    base = base.rstrip("/")
+    if not base.endswith("/v2/pipeline"):
+        base = base + "/v2/pipeline"
+    return base, token
+
+
+def use_turso() -> bool:
+    url, token = _turso_config()
+    return bool(url and token)
+
+
+def _get_turso_client(url: str, token: str) -> httpx.Client:
+    global _TURSO_CLIENT, _TURSO_CLIENT_KEY
+    key = (url, token)
+    if _TURSO_CLIENT is None or _TURSO_CLIENT_KEY != key:
+        if _TURSO_CLIENT is not None:
+            try:
+                _TURSO_CLIENT.close()
+            except Exception:
+                pass
+        _TURSO_CLIENT = httpx.Client(
+            timeout=15.0,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        _TURSO_CLIENT_KEY = key
+    return _TURSO_CLIENT
+
+
+def _hrana_encode_arg(val: Any) -> dict[str, Any]:
+    if val is None:
+        return {"type": "null"}
+    if isinstance(val, bool):
+        return {"type": "integer", "value": "1" if val else "0"}
+    if isinstance(val, int):
+        return {"type": "integer", "value": str(val)}
+    if isinstance(val, float):
+        return {"type": "float", "value": val}
+    if isinstance(val, (bytes, bytearray)):
+        return {"type": "blob", "base64": base64.b64encode(bytes(val)).decode("ascii")}
+    return {"type": "text", "value": str(val)}
+
+
+def _hrana_decode_val(cell: dict[str, Any]) -> Any:
+    t = cell.get("type")
+    if t == "null" or t is None:
+        return None
+    if t == "integer":
+        return int(cell["value"])
+    if t == "float":
+        return float(cell["value"])
+    if t == "blob":
+        return base64.b64decode(cell.get("base64") or "")
+    return cell.get("value", "")
+
+
+def _turso_pipeline(statements: list[tuple[str, tuple[Any, ...]]]) -> list[dict[str, Any]]:
+    """Execute one or more SQL statements in a single Turso Hrana HTTP /v2/pipeline round-trip."""
+    url, token = _turso_config()
+    if not url or not token:
+        raise RuntimeError("Turso is not configured.")
+    reqs: list[dict[str, Any]] = []
+    for sql, args in statements:
+        stmt: dict[str, Any] = {"sql": sql}
+        if args:
+            stmt["args"] = [_hrana_encode_arg(a) for a in args]
+        reqs.append({"type": "execute", "stmt": stmt})
+    reqs.append({"type": "close"})
+
+    client = _get_turso_client(url, token)
+    resp = client.post(url, json={"requests": reqs})
+    resp.raise_for_status()
+    data = resp.json()
+    results = data.get("results") or []
+    out: list[dict[str, Any]] = []
+    for idx in range(len(statements)):
+        item = results[idx] if idx < len(results) else {}
+        if item.get("type") == "error":
+            err = item.get("error") or {}
+            raise RuntimeError(f"Turso SQL error ({err.get('code', 'ERR')}): {err.get('message', 'unknown')}")
+        res_obj = ((item.get("response") or {}).get("result")) or {}
+        cols = [c.get("name") or f"col_{i}" for i, c in enumerate(res_obj.get("cols") or [])]
+        rows = [
+            {cols[i]: _hrana_decode_val(cell) for i, cell in enumerate(row)}
+            for row in (res_obj.get("rows") or [])
+        ]
+        raw_lid = res_obj.get("last_insert_rowid")
+        out.append({
+            "rows": rows,
+            "lastrowid": int(raw_lid) if raw_lid not in (None, "") else 0,
+            "affected": int(res_obj.get("affected_row_count") or 0),
+        })
+    return out
 
 
 def active_db_path() -> Path:
@@ -109,128 +225,126 @@ def guild_context(guild_id: int | str | None) -> Iterator[None]:
 for _d in (DATA_DIR, UPLOADS_DIR, EXPORTS_DIR, ASSETS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-SCHEMA = """
-PRAGMA foreign_keys = ON;
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS assignment_projects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL DEFAULT 'Untitled assignment',
+        subject TEXT NOT NULL DEFAULT '',
+        generation_mode TEXT NOT NULL DEFAULT 'auto',
+        status TEXT NOT NULL DEFAULT 'draft',
+        extracted_text TEXT NOT NULL DEFAULT '',
+        doc_settings_json TEXT NOT NULL DEFAULT '{}',
+        quality_report_json TEXT NOT NULL DEFAULT '{}',
+        job_status TEXT NOT NULL DEFAULT 'idle',
+        job_stage TEXT NOT NULL DEFAULT '',
+        job_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS uploaded_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES assignment_projects(id) ON DELETE CASCADE,
+        original_filename TEXT NOT NULL,
+        file_type TEXT NOT NULL,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        storage_path TEXT NOT NULL,
+        extraction_status TEXT NOT NULL DEFAULT 'pending',
+        extraction_note TEXT NOT NULL DEFAULT '',
+        page_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS assignment_briefs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL UNIQUE REFERENCES assignment_projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        instructions_json TEXT NOT NULL DEFAULT '[]',
+        task_verbs_json TEXT NOT NULL DEFAULT '[]',
+        questions_json TEXT NOT NULL DEFAULT '[]',
+        formatting_requirements_json TEXT NOT NULL DEFAULT '{}',
+        practical_requirements_json TEXT NOT NULL DEFAULT '[]',
+        submission_instructions TEXT NOT NULL DEFAULT '',
+        missing_info_json TEXT NOT NULL DEFAULT '[]',
+        recommended_mode TEXT NOT NULL DEFAULT 'solve',
+        humanize INTEGER NOT NULL DEFAULT 0,
+        confirmed_by_user INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS assignment_sections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES assignment_projects(id) ON DELETE CASCADE,
+        ord INTEGER NOT NULL DEFAULT 0,
+        question_number TEXT NOT NULL DEFAULT '1',
+        heading TEXT NOT NULL DEFAULT '',
+        source_text TEXT NOT NULL DEFAULT '',
+        generated_text TEXT NOT NULL DEFAULT '',
+        edited_text TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT NOT NULL DEFAULT '',
+        ai_score REAL DEFAULT NULL,
+        ai_feedback_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS document_exports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES assignment_projects(id) ON DELETE CASCADE,
+        format TEXT NOT NULL,
+        template_used TEXT NOT NULL DEFAULT 'clean_academic',
+        renderer TEXT NOT NULL DEFAULT '',
+        file_size INTEGER NOT NULL DEFAULT 0,
+        storage_path TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS user_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        default_student_details_json TEXT NOT NULL DEFAULT '{}',
+        default_template TEXT NOT NULL DEFAULT 'clean_academic',
+        ai_provider TEXT NOT NULL DEFAULT 'mock',
+        ai_model TEXT NOT NULL DEFAULT '',
+        api_key TEXT NOT NULL DEFAULT '',
+        local_endpoint TEXT NOT NULL DEFAULT '',
+        formatting_preferences_json TEXT NOT NULL DEFAULT '{}',
+        default_humanize INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS student_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        label TEXT NOT NULL,
+        student_name TEXT NOT NULL DEFAULT '',
+        student_id TEXT NOT NULL DEFAULT '',
+        institution TEXT NOT NULL DEFAULT '',
+        department TEXT NOT NULL DEFAULT '',
+        section TEXT NOT NULL DEFAULT '',
+        semester TEXT NOT NULL DEFAULT '',
+        logo_filename TEXT NOT NULL DEFAULT '',
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS courses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        course_code TEXT NOT NULL DEFAULT '',
+        course_name TEXT NOT NULL,
+        instructor TEXT NOT NULL DEFAULT '',
+        citation_style TEXT NOT NULL DEFAULT 'APA',
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS blob_storage (
+        key TEXT PRIMARY KEY,
+        mime_type TEXT NOT NULL DEFAULT '',
+        data_base64 TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+)
 
-CREATE TABLE IF NOT EXISTS schema_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS assignment_projects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL DEFAULT 'Untitled assignment',
-    subject TEXT NOT NULL DEFAULT '',
-    generation_mode TEXT NOT NULL DEFAULT 'auto',
-    status TEXT NOT NULL DEFAULT 'draft',
-    extracted_text TEXT NOT NULL DEFAULT '',
-    doc_settings_json TEXT NOT NULL DEFAULT '{}',
-    quality_report_json TEXT NOT NULL DEFAULT '{}',
-    job_status TEXT NOT NULL DEFAULT 'idle',
-    job_stage TEXT NOT NULL DEFAULT '',
-    job_error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS uploaded_files (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL REFERENCES assignment_projects(id) ON DELETE CASCADE,
-    original_filename TEXT NOT NULL,
-    file_type TEXT NOT NULL,
-    file_size INTEGER NOT NULL DEFAULT 0,
-    storage_path TEXT NOT NULL,
-    extraction_status TEXT NOT NULL DEFAULT 'pending',
-    extraction_note TEXT NOT NULL DEFAULT '',
-    page_count INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS assignment_briefs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL UNIQUE REFERENCES assignment_projects(id) ON DELETE CASCADE,
-    title TEXT NOT NULL DEFAULT '',
-    subject TEXT NOT NULL DEFAULT '',
-    instructions_json TEXT NOT NULL DEFAULT '[]',
-    task_verbs_json TEXT NOT NULL DEFAULT '[]',
-    questions_json TEXT NOT NULL DEFAULT '[]',
-    formatting_requirements_json TEXT NOT NULL DEFAULT '{}',
-    practical_requirements_json TEXT NOT NULL DEFAULT '[]',
-    submission_instructions TEXT NOT NULL DEFAULT '',
-    missing_info_json TEXT NOT NULL DEFAULT '[]',
-    recommended_mode TEXT NOT NULL DEFAULT 'solve',
-    humanize INTEGER NOT NULL DEFAULT 0,
-    confirmed_by_user INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS assignment_sections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL REFERENCES assignment_projects(id) ON DELETE CASCADE,
-    ord INTEGER NOT NULL DEFAULT 0,
-    question_number TEXT NOT NULL DEFAULT '1',
-    heading TEXT NOT NULL DEFAULT '',
-    source_text TEXT NOT NULL DEFAULT '',
-    generated_text TEXT NOT NULL DEFAULT '',
-    edited_text TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending',
-    warnings_json TEXT NOT NULL DEFAULT '[]',
-    error TEXT NOT NULL DEFAULT '',
-    ai_score REAL DEFAULT NULL,
-    ai_feedback_json TEXT NOT NULL DEFAULT '{}',
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS document_exports (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id INTEGER NOT NULL REFERENCES assignment_projects(id) ON DELETE CASCADE,
-    format TEXT NOT NULL,
-    template_used TEXT NOT NULL DEFAULT 'clean_academic',
-    renderer TEXT NOT NULL DEFAULT '',
-    file_size INTEGER NOT NULL DEFAULT 0,
-    storage_path TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS user_settings (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    default_student_details_json TEXT NOT NULL DEFAULT '{}',
-    default_template TEXT NOT NULL DEFAULT 'clean_academic',
-    ai_provider TEXT NOT NULL DEFAULT 'mock',
-    ai_model TEXT NOT NULL DEFAULT '',
-    api_key TEXT NOT NULL DEFAULT '',
-    local_endpoint TEXT NOT NULL DEFAULT '',
-    formatting_preferences_json TEXT NOT NULL DEFAULT '{}',
-    default_humanize INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS student_profiles (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    label TEXT NOT NULL,
-    student_name TEXT NOT NULL DEFAULT '',
-    student_id TEXT NOT NULL DEFAULT '',
-    institution TEXT NOT NULL DEFAULT '',
-    department TEXT NOT NULL DEFAULT '',
-    section TEXT NOT NULL DEFAULT '',
-    semester TEXT NOT NULL DEFAULT '',
-    logo_filename TEXT NOT NULL DEFAULT '',
-    is_default INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS courses (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    course_code TEXT NOT NULL DEFAULT '',
-    course_name TEXT NOT NULL,
-    instructor TEXT NOT NULL DEFAULT '',
-    citation_style TEXT NOT NULL DEFAULT 'APA',
-    created_at TEXT NOT NULL
-);
-"""
+SCHEMA = "PRAGMA foreign_keys = ON;\n" + ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 
 DEFAULT_STUDENT_DETAILS = {
     "institution": "",
@@ -275,60 +389,206 @@ def conn() -> sqlite3.Connection:
     return c
 
 
-def init() -> None:
+def _default_settings_seed_tuple() -> tuple[Any, ...]:
+    env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+    env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
+    env_provider = os.environ.get("AI_PROVIDER", "").strip().lower()
+    if not env_provider:
+        env_provider = "gemini" if env_gemini else ("openai" if env_openai else "mock")
+    env_key = env_gemini if env_provider == "gemini" else (env_openai if env_provider == "openai" else "")
+    env_model = os.environ.get("AI_MODEL", "").strip() or (
+        "gemini-3.8-flash" if env_provider == "gemini" else ""
+    )
+    return (
+        json.dumps(DEFAULT_STUDENT_DETAILS),
+        env_provider,
+        env_model,
+        env_key,
+        json.dumps(DEFAULT_FORMATTING_PREFS),
+        now(),
+    )
+
+
+def _target_cache_key() -> str:
+    url, _ = _turso_config()
+    return f"turso:{url}" if url else f"sqlite:{active_db_path()}"
+
+
+def batch(statements: list[tuple[str, tuple[Any, ...]]]) -> list[dict[str, Any]]:
+    """Execute multiple SQL statements in a single batched round-trip (Turso pipeline or local transaction)."""
+    if not statements:
+        return []
+    if use_turso():
+        return _turso_pipeline(statements)
+    out: list[dict[str, Any]] = []
     with conn() as c:
-        if not IS_VERCEL:
-            c.execute("PRAGMA journal_mode = WAL")
-        c.executescript(SCHEMA)
-        # Safe additive migration for existing SQLite databases
-        sec_cols = {r[1] for r in c.execute("PRAGMA table_info(assignment_sections)").fetchall()}
-        if "ai_score" not in sec_cols:
-            c.execute("ALTER TABLE assignment_sections ADD COLUMN ai_score REAL DEFAULT NULL")
-        if "ai_feedback_json" not in sec_cols:
-            c.execute("ALTER TABLE assignment_sections ADD COLUMN ai_feedback_json TEXT NOT NULL DEFAULT '{}'")
-        c.execute(
-            "INSERT INTO schema_meta(key, value) VALUES('version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(SCHEMA_VERSION),),
+        for sql, args in statements:
+            cur = c.execute(sql, args)
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            out.append({"rows": rows, "lastrowid": cur.lastrowid or 0, "affected": cur.rowcount or 0})
+    return out
+
+
+def init(force: bool = False) -> None:
+    """
+    Fast-path schema initializer:
+      - Warm container: 0 queries (cached per DB target).
+      - Cold container on an already-migrated DB: 1 single query checking schema_meta.version & user_settings.
+      - Fresh / legacy DB: 1 single batched pipeline call instead of a 20-30 query migration waterfall.
+    """
+    tkey = _target_cache_key()
+    if not force and tkey in _INITIALIZED_TARGETS:
+        return
+
+    # 1. Fast-path single-query version check (skips all CREATE TABLE / PRAGMA checks when up-to-date)
+    current_ver: int | None = None
+    has_settings = False
+    try:
+        res = q(
+            "SELECT (SELECT value FROM schema_meta WHERE key = 'version') AS v, "
+            "(SELECT id FROM user_settings WHERE id = 1) AS s",
+            one=True,
         )
-        exists = c.execute("SELECT id FROM user_settings WHERE id = 1").fetchone()
-        if not exists:
-            env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
-            env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
-            env_provider = os.environ.get("AI_PROVIDER", "").strip().lower()
-            if not env_provider:
-                env_provider = "gemini" if env_gemini else ("openai" if env_openai else "mock")
-            env_key = env_gemini if env_provider == "gemini" else (env_openai if env_provider == "openai" else "")
-            env_model = os.environ.get("AI_MODEL", "").strip() or (
-                "gemini-3.8-flash" if env_provider == "gemini" else ""
-            )
-            c.execute(
-                """INSERT INTO user_settings(
-                    id, default_student_details_json, default_template,
-                    ai_provider, ai_model, api_key, local_endpoint,
-                    formatting_preferences_json, default_humanize, updated_at
-                ) VALUES (1, ?, 'hec_standard', ?, ?, ?, '', ?, 0, ?)""",
-                (
-                    json.dumps(DEFAULT_STUDENT_DETAILS),
-                    env_provider,
-                    env_model,
-                    env_key,
-                    json.dumps(DEFAULT_FORMATTING_PREFS),
-                    now(),
-                ),
-            )
+        if res:
+            if res.get("v") is not None and str(res["v"]).isdigit():
+                current_ver = int(res["v"])
+            has_settings = res.get("s") is not None
+        if current_ver == SCHEMA_VERSION and has_settings:
+            _INITIALIZED_TARGETS.add(tkey)
+            return
+    except Exception:
+        # Fresh database where schema_meta or user_settings does not exist yet
+        current_ver = None
+
+    # 2. Single batched migration call (1 HTTP pipeline on Turso, 1 transaction on SQLite)
+    if not use_turso() and not IS_VERCEL:
+        try:
+            with conn() as c:
+                c.execute("PRAGMA journal_mode = WAL")
+        except Exception:
+            pass
+
+    stmts: list[tuple[str, tuple[Any, ...]]] = [(s, ()) for s in SCHEMA_STATEMENTS]
+    stmts.append((
+        "INSERT INTO schema_meta(key, value) VALUES('version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(SCHEMA_VERSION),),
+    ))
+    stmts.append((
+        """INSERT OR IGNORE INTO user_settings(
+            id, default_student_details_json, default_template,
+            ai_provider, ai_model, api_key, local_endpoint,
+            formatting_preferences_json, default_humanize, updated_at
+        ) VALUES (1, ?, 'hec_standard', ?, ?, ?, '', ?, 0, ?)""",
+        _default_settings_seed_tuple(),
+    ))
+    batch(stmts)
+
+    # 3. Additive column migrations ONLY when upgrading a legacy DB (< v2)
+    if current_ver is not None and current_ver < 2:
+        cols_rows = q("PRAGMA table_info(assignment_sections)")
+        sec_cols = {r.get("name") for r in cols_rows}
+        alter_stmts: list[tuple[str, tuple[Any, ...]]] = []
+        if "ai_score" not in sec_cols:
+            alter_stmts.append(("ALTER TABLE assignment_sections ADD COLUMN ai_score REAL DEFAULT NULL", ()))
+        if "ai_feedback_json" not in sec_cols:
+            alter_stmts.append(("ALTER TABLE assignment_sections ADD COLUMN ai_feedback_json TEXT NOT NULL DEFAULT '{}'", ()))
+        if alter_stmts:
+            batch(alter_stmts)
+
+    _INITIALIZED_TARGETS.add(tkey)
 
 
 def q(sql: str, args: tuple = (), one: bool = False) -> Any:
+    if use_turso():
+        rows = _turso_pipeline([(sql, args)])[0]["rows"]
+        return (rows[0] if rows else None) if one else rows
     with conn() as c:
         rows = [dict(r) for r in c.execute(sql, args).fetchall()]
     return (rows[0] if rows else None) if one else rows
 
 
 def run(sql: str, args: tuple = ()) -> int:
+    if use_turso():
+        return _turso_pipeline([(sql, args)])[0]["lastrowid"]
     with conn() as c:
         cur = c.execute(sql, args)
         return cur.lastrowid or 0
+
+
+# ---------------------------------------------------------------------------
+# Cross-Container Persistent Blob Storage (prevents /tmp 404s on Vercel)
+# ---------------------------------------------------------------------------
+
+def _kind_dir(kind: str) -> Path:
+    if kind == "asset":
+        d = active_assets_dir()
+    elif kind == "export":
+        d = active_exports_dir()
+    else:
+        d = active_uploads_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def save_blob(kind: str, filename: str, data: bytes, mime_type: str = "") -> Path:
+    """Save binary file locally AND persist data_base64 in DB when running on Turso/Vercel."""
+    safe = Path(filename).name
+    target = _kind_dir(kind) / safe
+    target.write_bytes(data)
+    if (use_turso() or IS_VERCEL) and len(data) <= 8 * 1024 * 1024:
+        mime = mime_type or mimetypes.guess_type(safe)[0] or "application/octet-stream"
+        b64 = base64.b64encode(data).decode("ascii")
+        try:
+            run(
+                """INSERT INTO blob_storage(key, mime_type, data_base64, created_at)
+                   VALUES(?,?,?,?)
+                   ON CONFLICT(key) DO UPDATE SET
+                       mime_type=excluded.mime_type,
+                       data_base64=excluded.data_base64,
+                       created_at=excluded.created_at""",
+                (f"{kind}/{safe}", mime, b64, now()),
+            )
+        except Exception:
+            pass
+    return target
+
+
+def ensure_local_file(kind: str, path_or_name: str) -> Path | None:
+    """Return local file path, automatically hydrating from blob_storage if /tmp vanished on another container."""
+    if not path_or_name:
+        return None
+    p = Path(path_or_name)
+    if p.exists() and p.is_file():
+        return p
+    safe = p.name
+    candidate = _kind_dir(kind) / safe
+    if candidate.exists() and candidate.is_file():
+        return candidate
+    try:
+        row = q("SELECT data_base64 FROM blob_storage WHERE key=?", (f"{kind}/{safe}",), one=True)
+        if row and row.get("data_base64"):
+            raw = base64.b64decode(row["data_base64"])
+            candidate.write_bytes(raw)
+            return candidate
+    except Exception:
+        pass
+    return None
+
+
+def delete_blob(kind: str, path_or_name: str) -> None:
+    if not path_or_name:
+        return
+    safe = Path(path_or_name).name
+    try:
+        (_kind_dir(kind) / safe).unlink(missing_ok=True)
+    except Exception:
+        pass
+    if use_turso() or IS_VERCEL:
+        try:
+            run("DELETE FROM blob_storage WHERE key=?", (f"{kind}/{safe}",))
+        except Exception:
+            pass
 
 
 def touch(pid: int) -> None:

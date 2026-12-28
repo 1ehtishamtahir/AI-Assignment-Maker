@@ -20,6 +20,7 @@ from app.workflow import GRAPH, WORKFLOW_STAGES
 @pytest.fixture(autouse=True)
 def isolated_test_db(tmp_path, monkeypatch):
     """Run every test against an isolated temporary SQLite DB so real user data & API keys are never touched."""
+    monkeypatch.setattr(db, "DATA_DIR", tmp_path)
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(db, "UPLOADS_DIR", tmp_path / "uploads")
     monkeypatch.setattr(db, "EXPORTS_DIR", tmp_path / "exports")
@@ -607,6 +608,76 @@ def test_gemini_fast_503_failover_and_cooldown(monkeypatch):
     assert out2 == "OK_FAST_FAILOVER"
     assert called_models == ["gemini-3.1-flash-lite"]
     llm_mod._MODEL_COOLDOWN_UNTIL.clear()
+
+
+def test_turso_pipeline_schema_fast_path_and_blob_recovery(monkeypatch):
+    """Verify (1) 1-query cold-start schema fast-path, (2) Turso /v2/pipeline batching, and (3) blob_storage /tmp recovery."""
+    import httpx
+
+    # 1. Cross-container /tmp vanish recovery via blob_storage (data_base64)
+    monkeypatch.setattr(db, "IS_VERCEL", True)
+    png_bytes = _make_png()
+    saved_path = db.save_blob("asset", "logo_cloud_test.png", png_bytes, "image/png")
+    assert saved_path.exists()
+    # Simulate a brand-new serverless container where /tmp file does not exist
+    saved_path.unlink()
+    assert not saved_path.exists()
+    recovered = db.ensure_local_file("asset", "logo_cloud_test.png")
+    assert recovered is not None and recovered.exists()
+    assert recovered.read_bytes() == png_bytes
+    db.delete_blob("asset", "logo_cloud_test.png")
+    assert db.ensure_local_file("asset", "logo_cloud_test.png") is None
+
+    # 2. Turso Hrana HTTP /v2/pipeline + 1-query cold-start schema_meta fast-path
+    monkeypatch.setenv("TURSO_DATABASE_URL", "libsql://demo-db.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "test-turso-token")
+    db._INITIALIZED_TARGETS.clear()
+
+    pipeline_calls: list[list[str]] = []
+
+    class _FakeTursoClient:
+        def post(self, url, json=None):
+            assert url == "https://demo-db.turso.io/v2/pipeline"
+            sqls = [r["stmt"]["sql"] for r in json["requests"] if r["type"] == "execute"]
+            pipeline_calls.append(sqls)
+            req = httpx.Request("POST", url)
+            # First call simulates an already-migrated DB at SCHEMA_VERSION -> 1 single query, ZERO CREATE TABLEs!
+            if "schema_meta" in sqls[0] and len(sqls) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "type": "ok",
+                                "response": {
+                                    "type": "execute",
+                                    "result": {
+                                        "cols": [{"name": "v"}, {"name": "s"}],
+                                        "rows": [[{"type": "text", "value": str(db.SCHEMA_VERSION)}, {"type": "integer", "value": "1"}]],
+                                        "affected_row_count": 0,
+                                        "last_insert_rowid": None,
+                                    },
+                                },
+                            }
+                        ]
+                    },
+                    request=req,
+                )
+            return httpx.Response(200, json={"results": []}, request=req)
+
+    monkeypatch.setattr(db, "_get_turso_client", lambda u, t: _FakeTursoClient())
+    assert db.use_turso() is True
+    db.init()
+    # Cold start on up-to-date Turso DB must execute EXACTLY 1 query (no 20-30 query migration waterfall!)
+    assert len(pipeline_calls) == 1
+    assert len(pipeline_calls[0]) == 1
+    assert "schema_meta" in pipeline_calls[0][0]
+
+    # Warm container repeat init() must execute ZERO queries!
+    db.init()
+    assert len(pipeline_calls) == 1
+
+    db._INITIALIZED_TARGETS.clear()
 
 
 

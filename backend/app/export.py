@@ -321,9 +321,7 @@ def _clean_display_title(raw: str) -> str:
 def _resolve_asset(filename: str) -> Path | None:
     if not filename:
         return None
-    safe = Path(filename).name
-    p = db.active_assets_dir() / safe
-    return p if p.exists() and p.is_file() else None
+    return db.ensure_local_file("asset", Path(filename).name)
 
 
 IMG_RE = re.compile(r"^!\[([^\]]*)\]\((?:asset://|/api/assets/)?([^)\s]+)\)\s*$")

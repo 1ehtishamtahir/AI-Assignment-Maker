@@ -1110,7 +1110,10 @@ def node_extract_text(state: WorkflowState) -> WorkflowState:
             ocr_needed = True
             continue
         try:
-            res = extract.extract_document(f["storage_path"], f["file_type"])
+            local_p = db.ensure_local_file("upload", f["storage_path"])
+            if not local_p:
+                raise FileNotFoundError(f"Uploaded file unavailable: {f['original_filename']}")
+            res = extract.extract_document(str(local_p), f["file_type"])
             db.run(
                 "UPDATE uploaded_files SET extraction_status=?, extraction_note=?, page_count=? WHERE id=?",
                 (res["status"], res["note"], res["page_count"], f["id"]),
@@ -1141,7 +1144,10 @@ def node_ocr_if_needed(state: WorkflowState) -> WorkflowState:
     for f in files:
         if f["file_type"] != "image":
             continue
-        res = extract.extract_document(f["storage_path"], "image")
+        local_p = db.ensure_local_file("upload", f["storage_path"])
+        if not local_p:
+            continue
+        res = extract.extract_document(str(local_p), "image")
         db.run(
             "UPDATE uploaded_files SET extraction_status=?, extraction_note=?, page_count=? WHERE id=?",
             (res["status"], res["note"], res["page_count"], f["id"]),
@@ -1163,8 +1169,8 @@ def _collect_gemini_attachments(pid: int, max_bytes: int = 15 * 1024 * 1024) -> 
     attachments: list[dict[str, Any]] = []
     total = 0
     for f in files:
-        p = Path(f["storage_path"])
-        if not p.exists():
+        p = db.ensure_local_file("upload", f["storage_path"])
+        if not p or not p.exists():
             continue
         ext = p.suffix.lower()
         mime = (
@@ -1503,6 +1509,13 @@ def node_export_docx(state: WorkflowState) -> WorkflowState:
     base = db.active_exports_dir() / f"project_{pid}_{uuid.uuid4().hex[:8]}"
     docx_path = base.with_suffix(".docx")
     export.build_docx(proj, sections, cfg, docx_path)
+    if db.use_turso() or db.IS_VERCEL:
+        db.save_blob(
+            "export",
+            docx_path.name,
+            docx_path.read_bytes(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
 
     notes = list(state.get("export_notes") or [])
     if "docx" in formats:
@@ -1541,6 +1554,8 @@ def node_convert_pdf(state: WorkflowState) -> WorkflowState:
     docx_path = Path(state["docx_path"])
     pdf_path = docx_path.with_suffix(".pdf")
     renderer = export.convert_to_pdf(docx_path, pdf_path, proj, sections, cfg)
+    if db.use_turso() or db.IS_VERCEL:
+        db.save_blob("export", pdf_path.name, pdf_path.read_bytes(), "application/pdf")
 
     db.run(
         "INSERT INTO document_exports(project_id, format, template_used, renderer, file_size, storage_path, created_at) "
