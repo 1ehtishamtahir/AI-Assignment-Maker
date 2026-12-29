@@ -353,6 +353,18 @@ def _sync_reexport_only(pid: int, cfg_patch: dict[str, Any] | None = None, run_h
 # Discord Modals
 # ---------------------------------------------------------------------------
 
+async def _safe_report_error(interaction: discord.Interaction, label: str, error: Exception) -> None:
+    print(f"[Discord Bot] {label}: {error}", file=sys.stderr, flush=True)
+    msg = f"{label}: `{error}`"
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
+
+
 class EditDetailsModal(discord.ui.Modal, title="Verify / Edit Assignment Details"):
     def __init__(self, view: "AssignmentConfirmView"):
         super().__init__()
@@ -651,7 +663,7 @@ class EditUniversityModal(discord.ui.Modal, title="Set University Info"):
 
 class AssignmentConfirmView(discord.ui.View):
     def __init__(self, pid: int, bundle: dict[str, Any], guild_id: int | None = None):
-        super().__init__(timeout=900)
+        super().__init__(timeout=None)
         self.pid = pid
         self.guild_id = guild_id
         self.brief = dict(bundle["brief"])
@@ -668,6 +680,9 @@ class AssignmentConfirmView(discord.ui.View):
                 default_prof["id"] if default_prof else (profiles[0]["id"] if profiles else None)
             )
             self._build_items()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        await _safe_report_error(interaction, "Assignment action error", error)
 
     def _missing_fields(self) -> list[str]:
         miss = []
@@ -833,9 +848,11 @@ class AssignmentConfirmView(discord.ui.View):
         btn_mode = discord.ui.Button(label=f"Mode: {self.mode.capitalize()}", style=discord.ButtonStyle.secondary, row=2)
 
         async def _cycle_mode(inter: discord.Interaction):
+            await inter.response.defer()
             self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
-            self._build_items()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            await asyncio.to_thread(self._build_items)
+            em = await asyncio.to_thread(self.build_embed)
+            await inter.edit_original_response(embed=em, view=self)
 
         btn_mode.callback = _cycle_mode
         self.add_item(btn_mode)
@@ -847,9 +864,11 @@ class AssignmentConfirmView(discord.ui.View):
         )
 
         async def _toggle_hum(inter: discord.Interaction):
+            await inter.response.defer()
             self.humanize = not self.humanize
-            self._build_items()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            await asyncio.to_thread(self._build_items)
+            em = await asyncio.to_thread(self.build_embed)
+            await inter.edit_original_response(embed=em, view=self)
 
         btn_hum.callback = _toggle_hum
         self.add_item(btn_hum)
@@ -858,10 +877,12 @@ class AssignmentConfirmView(discord.ui.View):
         btn_tpl = discord.ui.Button(label=f"Format: {tpl_name}", style=discord.ButtonStyle.secondary, row=3)
 
         async def _cycle_tpl(inter: discord.Interaction):
+            await inter.response.defer()
             ids = [t[0] for t in TEMPLATES]
             self.template = ids[(ids.index(self.template) + 1) % len(ids)]
-            self._build_items()
-            await inter.response.edit_message(embed=self.build_embed(), view=self)
+            await asyncio.to_thread(self._build_items)
+            em = await asyncio.to_thread(self.build_embed)
+            await inter.edit_original_response(embed=em, view=self)
 
         btn_tpl.callback = _cycle_tpl
         self.add_item(btn_tpl)
@@ -892,7 +913,12 @@ class AssignmentConfirmView(discord.ui.View):
                 res = await asyncio.to_thread(_run_gen)
                 await _deliver_exports(inter.channel, inter.guild, res)
             except Exception as e:
-                await inter.followup.send(f"Generation failed: `{e}`")
+                print(f"[Discord Bot] Generation failed for project #{self.pid}: {e}", file=sys.stderr, flush=True)
+                try:
+                    await inter.followup.send(f"Generation failed: `{e}`")
+                except Exception:
+                    if inter.channel:
+                        await inter.channel.send(f"Generation failed: `{e}`")
 
         btn_go.callback = _confirm_generate
         self.add_item(btn_go)
@@ -906,62 +932,87 @@ def _sync_critic_improve_all(pid: int) -> dict[str, Any]:
     return _sync_reexport_only(pid, None, False)
 
 
+class PostExportButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"aam_post:(?P<action>critic|humanize|regen):(?P<pid>\d+)",
+):
+    """Persistent post-export action button that keeps working even after bot restarts."""
+
+    _SPECS = {
+        "critic": ("AI Rate & Improve Loop", discord.ButtonStyle.success),
+        "humanize": ("Humanize & Re-Export", discord.ButtonStyle.primary),
+        "regen": ("Regenerate All", discord.ButtonStyle.secondary),
+    }
+
+    def __init__(self, action: str, pid: int):
+        label, style = self._SPECS[action]
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=style,
+                custom_id=f"aam_post:{action}:{pid}",
+            )
+        )
+        self.action = action
+        self.pid = pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match.group("action"), int(match.group("pid")))
+
+    async def callback(self, inter: discord.Interaction):
+        gid = inter.guild_id
+        await inter.response.defer(thinking=True, ephemeral=True)
+        try:
+            if self.action == "critic":
+                def _run():
+                    with db.guild_context(gid):
+                        return _sync_critic_improve_all(self.pid)
+                note = "AI Critic graded & improved sections in loop:"
+                done_msg = "Improved DOCX + PDF posted below."
+            elif self.action == "humanize":
+                def _run():
+                    with db.guild_context(gid):
+                        return _sync_reexport_only(self.pid, None, True)
+                note = "Humanized (blader/humanizer) & re-exported:"
+                done_msg = "Humanized DOCX + PDF posted below."
+            else:
+                def _run():
+                    with db.guild_context(gid):
+                        bundle = _load_project_bundle(self.pid)
+                        return _sync_confirm_generate_export(
+                            self.pid,
+                            bundle["brief"],
+                            None,
+                            bundle["project"]["generation_mode"],
+                            bundle["brief"]["humanize"],
+                            bundle["doc_settings"].get("template") or "hec_standard",
+                            True,
+                        )
+                note = "Regenerated & re-exported:"
+                done_msg = "Regenerated DOCX + PDF posted below."
+
+            res = await asyncio.to_thread(_run)
+            await _deliver_exports(inter.channel, inter.guild, res, note=note)
+            try:
+                await inter.followup.send(done_msg, ephemeral=True)
+            except Exception:
+                pass
+        except Exception as e:
+            await _safe_report_error(inter, f"Post-export '{self.action}' failed", e)
+
+
 class PostExportView(discord.ui.View):
     def __init__(self, pid: int, guild_id: int | None = None):
         super().__init__(timeout=None)
         self.pid = pid
         self.guild_id = guild_id
+        self.add_item(PostExportButton("critic", pid))
+        self.add_item(PostExportButton("humanize", pid))
+        self.add_item(PostExportButton("regen", pid))
 
-    @discord.ui.button(label="AI Rate & Improve Loop", style=discord.ButtonStyle.success)
-    async def btn_critic_improve(self, inter: discord.Interaction, _btn: discord.ui.Button):
-        gid = inter.guild_id or self.guild_id
-        await inter.response.defer(thinking=True)
-        try:
-            def _run():
-                with db.guild_context(gid):
-                    return _sync_critic_improve_all(self.pid)
-            res = await asyncio.to_thread(_run)
-            await _deliver_exports(inter.channel, inter.guild, res, note="AI Critic graded & improved sections in loop:")
-            await inter.followup.send("Improved DOCX + PDF posted below.", ephemeral=True)
-        except Exception as e:
-            await inter.followup.send(f"Critic improvement failed: `{e}`", ephemeral=True)
-
-    @discord.ui.button(label="Humanize & Re-Export", style=discord.ButtonStyle.primary)
-    async def btn_humanize(self, inter: discord.Interaction, _btn: discord.ui.Button):
-        gid = inter.guild_id or self.guild_id
-        await inter.response.defer(thinking=True)
-        try:
-            def _run():
-                with db.guild_context(gid):
-                    return _sync_reexport_only(self.pid, None, True)
-            res = await asyncio.to_thread(_run)
-            await _deliver_exports(inter.channel, inter.guild, res, note="Humanized (blader/humanizer) & re-exported:")
-            await inter.followup.send("Humanized DOCX + PDF posted below.", ephemeral=True)
-        except Exception as e:
-            await inter.followup.send(f"Humanize failed: `{e}`", ephemeral=True)
-
-    @discord.ui.button(label="Regenerate All", style=discord.ButtonStyle.secondary)
-    async def btn_regen(self, inter: discord.Interaction, _btn: discord.ui.Button):
-        gid = inter.guild_id or self.guild_id
-        await inter.response.defer(thinking=True)
-        try:
-            def _run():
-                with db.guild_context(gid):
-                    bundle = _load_project_bundle(self.pid)
-                    return _sync_confirm_generate_export(
-                        self.pid,
-                        bundle["brief"],
-                        None,
-                        bundle["project"]["generation_mode"],
-                        bundle["brief"]["humanize"],
-                        bundle["doc_settings"].get("template") or "hec_standard",
-                        True,
-                    )
-            res = await asyncio.to_thread(_run)
-            await _deliver_exports(inter.channel, inter.guild, res, note="Regenerated & re-exported:")
-            await inter.followup.send("Regenerated DOCX + PDF posted below.", ephemeral=True)
-        except Exception as e:
-            await inter.followup.send(f"Regenerate failed: `{e}`", ephemeral=True)
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        await _safe_report_error(interaction, "Post-export action error", error)
 
 
 async def _deliver_exports(channel: Any, guild: discord.Guild | None, res: dict[str, Any], note: str = "") -> None:
@@ -1246,7 +1297,7 @@ class ProfilesPanelView(discord.ui.View):
 
 class LogoAssignView(discord.ui.View):
     def __init__(self, logo_filename: str, guild_id: int | None = None):
-        super().__init__(timeout=300)
+        super().__init__(timeout=3600)
         self.logo_filename = logo_filename
         self.guild_id = guild_id
         with db.guild_context(guild_id):
@@ -1286,6 +1337,9 @@ class LogoAssignView(discord.ui.View):
 
         sel.callback = _assign
         self.add_item(sel)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: Any) -> None:
+        await _safe_report_error(interaction, "Logo assign error", error)
 
 
 class UniversityInfoPanelView(discord.ui.View):
@@ -1822,7 +1876,8 @@ async def provision_guild_channels(guild: discord.Guild) -> list[str]:
 @bot.event
 async def on_ready():
     print(f"[Discord Bot] Logged in as {bot.user} (ID: {bot.user.id}) in {len(bot.guilds)} server(s)")
-    # Register persistent views so buttons/dropdowns stay live across bot restarts
+    # Register persistent views + dynamic post-export buttons so NOTHING ever expires across restarts
+    bot.add_dynamic_items(PostExportButton)
     for view_cls in (ProfilesPanelView, UniversityInfoPanelView, CoursesPanelView, SettingsPanelView):
         try:
             bot.add_view(view_cls())
